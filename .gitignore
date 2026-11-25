@@ -1,0 +1,8 @@
+/target
+/.env
+/data/
+/docker_output.txt
+/.idea/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

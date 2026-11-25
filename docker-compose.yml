@@ -1,0 +1,29 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      APP_PASSWORD_HASH: ${APP_PASSWORD_HASH:?Set APP_PASSWORD_HASH in .env}
+      APP_ORIGIN: ${APP_ORIGIN:?Set APP_ORIGIN in .env}
+      LISTEN_ADDR: ${LISTEN_ADDR:-0.0.0.0:3000}
+      DATA_DIR: ${DATA_DIR:-/data}
+      VIRTUAL_HOST: ${DOMAIN}
+      VIRTUAL_PORT: "3000"
+      LETSENCRYPT_HOST: ${DOMAIN}
+      LETSENCRYPT_EMAIL: ${LETSENCRYPT_EMAIL}
+    volumes:
+      - files-data:${DATA_DIR:-/data}
+    networks:
+      - proxy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/_/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  files-data:
+
+networks:
+  proxy:
+    external: true

@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>Pliki</title>
+  <link rel="stylesheet" href="/_/static/app.css">
+  <script src="/_/static/app.js" defer></script>
+</head>
+<body>
+  {% macro file_row(file) %}
+  <div class="file-row" data-name="{{ file.name }}">
+    <svg class="file-icon kind-{{ file.kind }}" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-{{ file.kind }}"/></svg>
+    <div class="file-info">
+      <a href="{{ file.url }}" target="_blank" rel="noopener noreferrer">{{ file.name }}</a>
+      <small><span class="size" data-size="{{ file.size }}">{{ file.size }} B</span> · <time datetime="{{ file.uploaded_at }}">{{ file.uploaded_at }}</time></small>
+    </div>
+    <div class="actions">
+      <button class="secondary copy icon-button" data-url="{{ file.url }}" title="Kopiuj link" aria-label="Kopiuj link do {{ file.name }}"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-link"/></svg></button>
+      <button class="secondary rename icon-button" data-name="{{ file.name }}" title="Zmień nazwę" aria-label="Zmień nazwę {{ file.name }}"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-pencil"/></svg></button>
+      <button class="secondary danger delete icon-button" data-name="{{ file.name }}" title="Usuń" aria-label="Usuń {{ file.name }}"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-trash"/></svg></button>
+    </div>
+  </div>
+  {% endmacro %}
+  <main class="container">
+    <header><div><h1>Twoje pliki</h1><p>Przesyłaj i udostępniaj pliki.</p></div><button id="logout" class="secondary">Wyloguj</button></header>
+    <section id="dropzone" class="dropzone">
+      <h2>Przeciągnij pliki tutaj</h2>
+      <p>lub wybierz je z urządzenia</p>
+      <label class="button" for="files">Wybierz pliki</label>
+      <input id="files" type="file" multiple hidden>
+    </section>
+    <section id="queue" aria-live="polite"></section>
+    <section>
+      <h2>Pliki</h2>
+      <div class="list-tools">
+        <label class="file-search" for="file-search">Szukaj plików
+          <input id="file-search" type="search" autocomplete="off" placeholder="Wpisz nazwę pliku">
+        </label>
+        <button id="toggle-all-groups" type="button" class="secondary"{% if !has_groups %} hidden{% endif %}>Rozwiń wszystkie</button>
+      </div>
+      <p class="hint">Przeciągnij plik między innymi, aby zmienić kolejność, albo na środek innego pliku, aby utworzyć grupę.</p>
+      <div id="file-list" class="file-list">
+        {% for entry in entries %}
+        {% match entry %}
+        {% when Entry::File(file) %}
+        {% call file_row(file) %}{% endcall %}
+        {% when Entry::Group(group) %}
+        <div class="group" data-collapsed>
+          <div class="group-header">
+            <button type="button" class="group-toggle" aria-expanded="false">
+              <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron"/></svg>
+              <svg class="file-icon kind-folder" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-folder"/></svg>
+              <span class="group-name">{{ group.name }}</span>
+              <small class="group-count">{{ group.files.len() }}</small>
+            </button>
+            <div class="actions"><button type="button" class="secondary group-rename icon-button" title="Zmień nazwę grupy" aria-label="Zmień nazwę grupy"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-pencil"/></svg></button></div>
+          </div>
+          <div class="group-body" inert>
+            <div class="group-files">
+              {% for file in group.files %}
+              {% call file_row(file) %}{% endcall %}
+              {% endfor %}
+            </div>
+          </div>
+        </div>
+        {% endmatch %}
+        {% else %}
+        <p class="empty">Nie ma jeszcze żadnych plików.</p>
+        {% endfor %}
+        <p id="no-search-results" class="empty" role="status" hidden>Nie znaleziono pasujących plików.</p>
+      </div>
+    </section>
+  </main>
+  <template id="group-template">
+    <div class="group">
+      <div class="group-header">
+        <button type="button" class="group-toggle" aria-expanded="true">
+          <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron"/></svg>
+          <svg class="file-icon kind-folder" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-folder"/></svg>
+          <span class="group-name"></span>
+          <small class="group-count"></small>
+        </button>
+        <div class="actions"><button type="button" class="secondary group-rename icon-button" title="Zmień nazwę grupy" aria-label="Zmień nazwę grupy"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-pencil"/></svg></button></div>
+      </div>
+      <div class="group-body"><div class="group-files"></div></div>
+    </div>
+  </template>
+  <svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="icon-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/></symbol>
+    <symbol id="icon-video" viewBox="0 0 24 24"><rect x="2" y="5" width="15" height="14" rx="2"/><path d="m17 10 5-3v10l-5-3z"/></symbol>
+    <symbol id="icon-audio" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></symbol>
+    <symbol id="icon-archive" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M11 3v2h2v2h-2v2h2v2h-2"/><rect x="10" y="13" width="4" height="4" rx="1"/></symbol>
+    <symbol id="icon-other" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></symbol>
+    <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="icon-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></symbol>
+    <symbol id="icon-pencil" viewBox="0 0 24 24"><path d="M17 3a2.8 2.8 0 0 1 4 4L7.5 20.5 2 22l1.5-5.5z"/><path d="m15 5 4 4"/></symbol>
+    <symbol id="icon-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></symbol>
+  </svg>
+  <dialog id="overwrite-dialog">
+    <form method="dialog">
+      <h2>Plik już istnieje</h2>
+      <p id="overwrite-message"></p>
+      <div class="actions"><button value="cancel" class="secondary">Anuluj</button><button value="replace">Zastąp</button></div>
+    </form>
+  </dialog>
+  <dialog id="rename-dialog">
+    <form id="rename-form" method="dialog">
+      <h2>Zmień nazwę pliku</h2>
+      <label for="rename-name">Nowa nazwa</label>
+      <input id="rename-name" name="name" type="text" required autocomplete="off">
+      <button id="rename-generate" type="button" class="secondary">Wygeneruj losową nazwę</button>
+      <p id="rename-error" role="alert" aria-live="polite"></p>
+      <div class="actions">
+        <button id="rename-cancel" type="button" class="secondary">Anuluj</button>
+        <button id="rename-submit" type="submit">Zapisz</button>
+      </div>
+    </form>
+  </dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
