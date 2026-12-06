@@ -33,8 +33,8 @@ const PATH_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
-/// Signed-in session: expires after 15 days without opening the panel; each visit to `/_/` extends it.
-const SESSION_TTL: Duration = Duration::from_secs(15 * 24 * 60 * 60);
+/// Signed-in session: expires after 30 days without opening the panel; each visit to `/_/` extends it.
+const SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Anonymous session of the sign-in page, which only carries the form's CSRF token.
 const LOGIN_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
@@ -1315,7 +1315,7 @@ mod tests {
         );
         assert_eq!(rendered.header(header::REFERRER_POLICY), "same-origin");
 
-        // Opening the panel extends the session by another 15 days, also in the cookie.
+        // Opening the panel extends the session by another 30 days, also in the cookie.
         state
             .sessions
             .lock()
@@ -1334,12 +1334,12 @@ mod tests {
         assert_eq!(
             refreshed.header(header::SET_COOKIE),
             format!(
-                "{SESSION_COOKIE}={authenticated_id}; Path=/_/; Max-Age=1296000; HttpOnly; Secure; SameSite=Strict"
+                "{SESSION_COOKIE}={authenticated_id}; Path=/_/; Max-Age=2592000; HttpOnly; Secure; SameSite=Strict"
             )
         );
         assert!(
             state.sessions.lock().unwrap()[&authenticated_id].expires
-                > Instant::now() + Duration::from_secs(14 * 24 * 60 * 60)
+                > Instant::now() + Duration::from_secs(29 * 24 * 60 * 60)
         );
 
         // An expired session is not extended and redirects to the sign-in page.
@@ -1418,7 +1418,7 @@ mod tests {
                 .header(header::SET_COOKIE)
                 .to_str()
                 .unwrap()
-                .contains("Path=/_/; Max-Age=1296000; HttpOnly; Secure; SameSite=Strict")
+                .contains("Path=/_/; Max-Age=2592000; HttpOnly; Secure; SameSite=Strict")
         );
         let set_cookie = response.header(header::SET_COOKIE);
         let session_cookie = set_cookie.to_str().unwrap().split(';').next().unwrap();
