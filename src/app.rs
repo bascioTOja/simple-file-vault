@@ -199,6 +199,15 @@ pub fn router(state: AppState) -> Router {
             }),
         )
         .route(
+            "/_/static/favicon.svg",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/svg+xml")],
+                    include_str!("../static/favicon.svg"),
+                )
+            }),
+        )
+        .route(
             "/_/api/upload",
             post(upload).layer(DefaultBodyLimit::disable()),
         )
@@ -1371,6 +1380,10 @@ mod tests {
         let login_page = server.get("/_/login").await;
         login_page.assert_status_ok();
         assert!(login_page.text().contains("Zaloguj się"));
+        assert!(login_page.text().contains("/_/static/favicon.svg"));
+        let favicon = server.get("/_/static/favicon.svg").await;
+        favicon.assert_status_ok();
+        assert_eq!(favicon.header(header::CONTENT_TYPE), "image/svg+xml");
         assert!(
             login_page
                 .header(header::SET_COOKIE)
