@@ -11,7 +11,7 @@ search box also looks inside groups. The panel UI is in Polish.
 
 - Streaming uploads with no size limit, published atomically, with an overwrite prompt on name conflicts.
 - Upload by file picker, drag-and-drop or pasting from the clipboard (Ctrl+V); pasted screenshots get a
-  timestamped name such as `wklejone-20260101-120000.png`.
+  timestamped name such as `clipboard-20260101-120000.png`.
 - Public links served directly by nginx (Range requests, sandboxed CSP, forced download of active types).
 - Rename (including a random-name generator), delete and copy-link actions.
 - Drag-and-drop reordering and virtual groups with live, animated reflow; groups can be renamed and

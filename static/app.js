@@ -515,7 +515,7 @@ if (dropzone) {
     const now = new Date();
     const pad = value => String(value).padStart(2, "0");
     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-    return `wklejone-${stamp}${index ? `-${index + 1}` : ""}.${extension}`;
+    return `clipboard-${stamp}${index ? `-${index + 1}` : ""}.${extension}`;
   }
   document.addEventListener("paste", event => {
     if (drag || document.querySelector("dialog[open]")) return;
