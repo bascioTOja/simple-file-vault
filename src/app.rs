@@ -33,7 +33,10 @@ const PATH_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
-const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// Signed-in session: expires after 15 days without opening the panel; each visit to `/_/` extends it.
+const SESSION_TTL: Duration = Duration::from_secs(15 * 24 * 60 * 60);
+/// Anonymous session of the sign-in page, which only carries the form's CSRF token.
+const LOGIN_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 const LOGIN_ATTEMPTS: usize = 10;
 const GROUP_NAME_MAX_CHARS: usize = 100;
@@ -250,10 +253,28 @@ fn new_session(state: &AppState, authenticated: bool) -> (String, String) {
         Session {
             csrf: csrf.clone(),
             authenticated,
-            expires: Instant::now() + SESSION_TTL,
+            expires: Instant::now() + session_ttl(authenticated),
         },
     );
     (id, csrf)
+}
+fn session_ttl(authenticated: bool) -> Duration {
+    if authenticated {
+        SESSION_TTL
+    } else {
+        LOGIN_SESSION_TTL
+    }
+}
+/// Validates the signed-in session and extends it by another `SESSION_TTL`; returns its id and CSRF token.
+fn refresh_session(state: &AppState, headers: &HeaderMap) -> Result<(String, String), AppError> {
+    let mut sessions = state.sessions.lock().unwrap();
+    let now = Instant::now();
+    let (id, session) = cookie(headers)
+        .and_then(|id| sessions.get_mut(id).map(|session| (id, session)))
+        .filter(|(_, s)| s.expires > now && s.authenticated)
+        .ok_or(AppError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    session.expires = now + SESSION_TTL;
+    Ok((id.to_owned(), session.csrf.clone()))
 }
 fn session(state: &AppState, headers: &HeaderMap, authenticated: bool) -> Result<String, AppError> {
     let sessions = state.sessions.lock().unwrap();
@@ -286,10 +307,10 @@ fn authorize_csrf(
 fn authorize_write(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
     authorize_csrf(state, headers, true)
 }
-fn set_cookie(id: &str) -> String {
+fn set_cookie(id: &str, ttl: Duration) -> String {
     format!(
         "{SESSION_COOKIE}={id}; Path=/_/; Max-Age={}; HttpOnly; Secure; SameSite=Strict",
-        SESSION_TTL.as_secs()
+        ttl.as_secs()
     )
 }
 fn page<T: Template>(template: T) -> Result<Response, AppError> {
@@ -326,7 +347,7 @@ async fn login_page(State(state): State<AppState>) -> Result<Response, AppError>
     let mut response = page(LoginTemplate { csrf })?;
     response.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_str(&set_cookie(&id)).map_err(internal)?,
+        HeaderValue::from_str(&set_cookie(&id, LOGIN_SESSION_TTL)).map_err(internal)?,
     );
     Ok(response)
 }
@@ -376,7 +397,7 @@ async fn login(
     let mut response = axum::response::Redirect::to("/_/").into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_str(&set_cookie(&id)).map_err(internal)?,
+        HeaderValue::from_str(&set_cookie(&id, SESSION_TTL)).map_err(internal)?,
     );
     Ok(response)
 }
@@ -434,8 +455,8 @@ struct IndexTemplate {
 }
 
 async fn index(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, AppError> {
-    let csrf = match session(&state, &headers, true) {
-        Ok(csrf) => csrf,
+    let (id, csrf) = match refresh_session(&state, &headers) {
+        Ok(session) => session,
         Err(_) => return Ok(axum::response::Redirect::to("/_/login").into_response()),
     };
     let records: Vec<FileRecord> = sqlx::query_as(
@@ -483,11 +504,16 @@ async fn index(State(state): State<AppState>, headers: HeaderMap) -> Result<Resp
     }
     entries.sort_by_key(|(position, _)| *position);
     let entries = entries.into_iter().map(|(_, entry)| entry).collect();
-    page(IndexTemplate {
+    let mut response = page(IndexTemplate {
         csrf,
         entries,
         has_groups,
-    })
+    })?;
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&set_cookie(&id, SESSION_TTL)).map_err(internal)?,
+    );
+    Ok(response)
 }
 
 fn file_kind(name: &str) -> &'static str {
@@ -1288,6 +1314,50 @@ mod tests {
                 .contains("https://files.example.com/space%20%3F%23.txt")
         );
         assert_eq!(rendered.header(header::REFERRER_POLICY), "same-origin");
+
+        // Opening the panel extends the session by another 15 days, also in the cookie.
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(&authenticated_id)
+            .unwrap()
+            .expires = Instant::now() + Duration::from_secs(1);
+        let refreshed = server
+            .get("/_/")
+            .add_header(
+                header::COOKIE,
+                format!("{SESSION_COOKIE}={authenticated_id}"),
+            )
+            .await;
+        refreshed.assert_status_ok();
+        assert_eq!(
+            refreshed.header(header::SET_COOKIE),
+            format!(
+                "{SESSION_COOKIE}={authenticated_id}; Path=/_/; Max-Age=1296000; HttpOnly; Secure; SameSite=Strict"
+            )
+        );
+        assert!(
+            state.sessions.lock().unwrap()[&authenticated_id].expires
+                > Instant::now() + Duration::from_secs(14 * 24 * 60 * 60)
+        );
+
+        // An expired session is not extended and redirects to the sign-in page.
+        let (expired_id, _) = new_session(&state, true);
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(&expired_id)
+            .unwrap()
+            .expires = Instant::now();
+        let expired = server
+            .get("/_/")
+            .add_header(header::COOKIE, format!("{SESSION_COOKIE}={expired_id}"))
+            .await;
+        expired.assert_status(StatusCode::SEE_OTHER);
+        assert_eq!(expired.header(header::LOCATION), "/_/login");
+        assert!(expired.maybe_header(header::SET_COOKIE).is_none());
         assert!(
             rendered
                 .header(header::CONTENT_SECURITY_POLICY)
@@ -1301,6 +1371,13 @@ mod tests {
         let login_page = server.get("/_/login").await;
         login_page.assert_status_ok();
         assert!(login_page.text().contains("Zaloguj się"));
+        assert!(
+            login_page
+                .header(header::SET_COOKIE)
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=43200;")
+        );
         assert!(state.reconcile().await.is_err());
         tokio::fs::remove_file(dir.path().join("files").join("_"))
             .await
@@ -1341,7 +1418,7 @@ mod tests {
                 .header(header::SET_COOKIE)
                 .to_str()
                 .unwrap()
-                .contains("Path=/_/; Max-Age=43200; HttpOnly; Secure; SameSite=Strict")
+                .contains("Path=/_/; Max-Age=1296000; HttpOnly; Secure; SameSite=Strict")
         );
         let set_cookie = response.header(header::SET_COOKIE);
         let session_cookie = set_cookie.to_str().unwrap().split(';').next().unwrap();

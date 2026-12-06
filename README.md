@@ -100,8 +100,10 @@ set `DATA_DIR` and `LISTEN_ADDR`, but Secure cookies and the `Origin` check stil
 
 ## Security model
 
-The session cookie is host-only with `Path=/_/`, `HttpOnly`, `Secure` and `SameSite=Strict`; it expires
-after 12 hours and whenever the process restarts. `/` redirects to `/_/` so that the browser sends the
+The session cookie is host-only with `Path=/_/`, `HttpOnly`, `Secure` and `SameSite=Strict`. A signed-in
+session expires after 15 days without opening the panel: every visit to `/_/` extends it by another 15
+days (API requests do not). The anonymous session of the sign-in page lasts 12 hours. All sessions end
+when the process restarts. `/` redirects to `/_/` so that the browser sends the
 session cookie. Every state-changing request, including sign-in, requires a matching `Origin` header and
 an `X-CSRF-Token` header; signing in requires JavaScript. Sign-in is rate limited globally per process to
 10 attempts per minute, without trusting client-supplied IP headers. This is a simple limit that can
