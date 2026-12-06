@@ -32,7 +32,6 @@ if (dropzone) {
   const input = document.querySelector("#files");
   const queue = document.querySelector("#queue");
   const fileSearch = document.querySelector("#file-search");
-  const noSearchResults = document.querySelector("#no-search-results");
   const dialog = document.querySelector("#overwrite-dialog");
   const renameDialog = document.querySelector("#rename-dialog");
   const renameForm = document.querySelector("#rename-form");
@@ -52,12 +51,15 @@ if (dropzone) {
     while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++; }
     return `${unit ? size.toFixed(1) : size} ${units[unit]}`;
   }
-  document.querySelectorAll(".size").forEach(el => { el.textContent = formatSize(Number(el.dataset.size)); });
-  document.querySelectorAll("time").forEach(el => {
-    const date = new Date(el.dateTime);
-    if (!Number.isNaN(date.valueOf())) el.textContent = date.toLocaleString("pl-PL");
-  });
+  function formatEntries(root) {
+    root.querySelectorAll(".size").forEach(el => { el.textContent = formatSize(Number(el.dataset.size)); });
+    root.querySelectorAll("time").forEach(el => {
+      const date = new Date(el.dateTime);
+      if (!Number.isNaN(date.valueOf())) el.textContent = date.toLocaleString("pl-PL");
+    });
+  }
   const fileList = document.querySelector("#file-list");
+  formatEntries(fileList);
   const toggleAllGroups = document.querySelector("#toggle-all-groups");
   const groupTemplate = document.querySelector("#group-template");
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -102,7 +104,7 @@ if (dropzone) {
       collapseBeforeSearch = null;
     }
     fileList.classList.toggle("searching", Boolean(query));
-    noSearchResults.hidden = !query || rows.length === 0 || visible > 0;
+    fileList.querySelector("#no-search-results").hidden = !query || rows.length === 0 || visible > 0;
     refreshGroupControls();
   });
 
@@ -145,8 +147,10 @@ if (dropzone) {
     }
     return {items};
   }
+  let savesPending = 0;
   function saveLayout() {
     const body = JSON.stringify(serializeLayout());
+    savesPending++;
     saveQueue = saveQueue.then(async () => {
       try {
         const response = await fetch("/_/api/layout", {method: "PUT", headers: {"X-CSRF-Token": csrf, "Content-Type": "application/json"}, body});
@@ -155,9 +159,111 @@ if (dropzone) {
       } catch (error) {
         toast(`Nie udało się zapisać układu: ${error.message}. Odświeżam…`);
         setTimeout(() => location.reload(), 1500);
+      } finally {
+        savesPending--;
+        maybeRefresh();
       }
     });
   }
+
+  // Live updates: the server pushes a revision number after every change to files or layout, and the
+  // list is re-rendered from a fresh copy of the page. Refreshing waits while the user is dragging,
+  // renaming a group or saving a layout, so it never overwrites an action in progress.
+  let pageRevision = Number(document.querySelector('meta[name="revision"]').content);
+  let refreshPending = false;
+  let refreshing = false;
+  const busy = () => Boolean(drag || press || savesPending || fileList.querySelector(".group-name-input"));
+  function maybeRefresh() {
+    if (refreshPending && !refreshing && !busy()) refreshList();
+  }
+  function requestRefresh() {
+    refreshPending = true;
+    maybeRefresh();
+  }
+  // What the list shows, ignoring client-side state such as collapsed groups and formatted labels.
+  function listSignature(root) {
+    const row = el => [el.dataset.name, el.querySelector(".size")?.dataset.size, el.querySelector("time")?.dateTime];
+    return JSON.stringify([...root.children].flatMap(el => {
+      if (el.matches(".file-row")) return [row(el)];
+      if (el.matches(".group")) return [[el.querySelector(".group-name").textContent, [...el.querySelectorAll(".file-row")].map(row)]];
+      return [];
+    }));
+  }
+  function itemKeys(root) {
+    const keys = new Map();
+    const seen = new Map();
+    for (const el of root.querySelectorAll(".file-row, .group")) {
+      let key;
+      if (el.matches(".file-row")) key = `f:${el.dataset.name}`;
+      else {
+        const name = el.querySelector(".group-name").textContent;
+        const index = seen.get(name) ?? 0;
+        seen.set(name, index + 1);
+        key = `g:${index}:${name}`;
+      }
+      keys.set(key, el);
+    }
+    return keys;
+  }
+  async function refreshList() {
+    refreshPending = false;
+    refreshing = true;
+    try {
+      const response = await fetch("/_/", {cache: "no-store"});
+      if (response.redirected && new URL(response.url).pathname === "/_/login") { location.assign("/_/login"); return; }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const next = new DOMParser().parseFromString(await response.text(), "text/html");
+      const nextList = next.querySelector("#file-list");
+      if (!nextList) throw new Error("niepoprawna odpowiedź");
+      if (busy()) { refreshPending = true; return; }
+      pageRevision = Number(next.querySelector('meta[name="revision"]')?.content ?? pageRevision);
+      if (listSignature(nextList) === listSignature(fileList)) return;
+      const before = itemKeys(fileList);
+      const collapsed = new Map([...before].filter(([key]) => key.startsWith("g:")).map(([key, el]) => [key, el.hasAttribute("data-collapsed")]));
+      const rects = new Map([...before].map(([key, el]) => [key, el.getBoundingClientRect()]));
+      fileList.replaceChildren(...[...nextList.childNodes].map(node => document.adoptNode(node)));
+      const after = itemKeys(fileList);
+      for (const [key, group] of after) if (collapsed.has(key)) setCollapsed(group, collapsed.get(key));
+      formatEntries(fileList);
+      collapseBeforeSearch = null;
+      if (fileSearch.value.trim()) fileSearch.dispatchEvent(new Event("input"));
+      else { fileList.classList.remove("searching"); refreshGroupControls(); }
+      if (!reducedMotion.matches) animateRefresh(after, rects);
+    } catch (error) {
+      toast(`Nie udało się odświeżyć listy plików: ${error.message}`);
+    } finally {
+      refreshing = false;
+      maybeRefresh();
+    }
+  }
+  // FLIP across the swap: items are matched by file name or group, new ones fade in.
+  function animateRefresh(after, rects) {
+    const now = new Map([...after].map(([key, el]) => [key, el.getBoundingClientRect()]));
+    const keyOf = new Map([...after].map(([key, el]) => [el, key]));
+    for (const [key, el] of after) {
+      if (el.offsetParent === null) continue;
+      const old = rects.get(key);
+      if (!old) {
+        el.animate([{opacity: 0}, {opacity: 1}], {duration: 220, easing: "ease-out"});
+        continue;
+      }
+      let dx = old.left - now.get(key).left;
+      let dy = old.top - now.get(key).top;
+      const parent = el.parentElement.closest(".group");
+      const parentKey = parent && keyOf.get(parent);
+      if (parentKey && rects.has(parentKey)) {
+        dx -= rects.get(parentKey).left - now.get(parentKey).left;
+        dy -= rects.get(parentKey).top - now.get(parentKey).top;
+      }
+      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+      el.animate([{transform: `translate(${dx}px, ${dy}px)`}, {transform: "none"}],
+        {duration: 220, easing: "cubic-bezier(.2, .8, .2, 1)"});
+    }
+  }
+  const events = new EventSource("/_/api/events");
+  events.addEventListener("revision", event => {
+    if (Number(event.data) !== pageRevision) requestRefresh();
+  });
 
   function createGroup(name) {
     const group = groupTemplate.content.firstElementChild.cloneNode(true);
@@ -196,6 +302,7 @@ if (dropzone) {
         saveLayout();
       }
       if (refocus) toggle.focus();
+      maybeRefresh();
     };
     input.addEventListener("keydown", event => {
       if (event.key === "Enter") { event.preventDefault(); finish(true, true); }
@@ -215,7 +322,14 @@ if (dropzone) {
       return;
     }
     const rename = event.target.closest(".group-rename");
-    if (rename) startGroupRename(rename.closest(".group"));
+    if (rename) { startGroupRename(rename.closest(".group")); return; }
+    // File actions are delegated because live updates replace the rows.
+    const copy = event.target.closest(".copy");
+    if (copy) { copyLink(copy); return; }
+    const remove = event.target.closest(".delete");
+    if (remove) { deleteFile(remove); return; }
+    const renameFile = event.target.closest(".rename");
+    if (renameFile) openRenameDialog(renameFile);
   }, true);
 
   // Dragging with pointer events: works for mouse, pen and touch (after a long press).
@@ -239,6 +353,8 @@ if (dropzone) {
     window.removeEventListener("pointermove", onPointerMove);
     window.removeEventListener("pointerup", onPointerUp);
     window.removeEventListener("pointercancel", onPointerCancel);
+    // A live update may have been deferred by the press or drag that just ended.
+    setTimeout(maybeRefresh, 0);
   }
   function onPointerMove(event) {
     if (event.pointerId !== (press || drag)?.pointerId) return;
@@ -479,6 +595,7 @@ if (dropzone) {
         }
         if (status >= 200 && status < 300) {
           changed = true;
+          row.classList.add("done");
           label.textContent = `${file.name} — gotowe`;
         } else if (status === 409) {
           row.remove();
@@ -492,8 +609,13 @@ if (dropzone) {
       }
     }
     running = false;
-    if (changed && !failed) location.reload();
-    else if (changed) toast("Odśwież stronę, aby zobaczyć przesłane pliki.");
+    if (changed) {
+      changed = false;
+      await refreshList();
+      // Finished uploads are now in the list; failed ones stay visible with their error.
+      if (!failed) queue.querySelectorAll(".upload-row.done").forEach(row => row.remove());
+    }
+    failed = false;
   }
   function enqueue(files) { pending.push(...files); processQueue(); }
   input.addEventListener("change", () => { enqueue(input.files); input.value = ""; });
@@ -533,27 +655,28 @@ if (dropzone) {
     toast(named.length === 1 ? "Wklejono plik ze schowka." : `Wklejono pliki ze schowka: ${named.length}.`);
     enqueue(named);
   });
-  document.querySelectorAll(".copy").forEach(button => button.addEventListener("click", async () => {
+  async function copyLink(button) {
     try { await navigator.clipboard.writeText(button.dataset.url); toast("Link skopiowany."); }
     catch { toast("Nie udało się skopiować linku."); }
-  }));
-  document.querySelectorAll(".delete").forEach(button => button.addEventListener("click", async () => {
+  }
+  async function deleteFile(button) {
     if (!confirm(`Usunąć „${button.dataset.name}”?`)) return;
     button.disabled = true;
     try {
       const response = await fetch(`/_/api/files/${encodeURIComponent(button.dataset.name)}`, {method: "DELETE", headers: {"X-CSRF-Token": csrf}});
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      location.reload();
+      if (response.status === 404) toast("Ten plik został już usunięty.");
+      else if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      await refreshList();
     } catch (error) { toast(`Nie udało się usunąć pliku: ${error.message}`); button.disabled = false; }
-  }));
-  document.querySelectorAll(".rename").forEach(button => button.addEventListener("click", () => {
+  }
+  function openRenameDialog(button) {
     renamingName = button.dataset.name;
     renameInput.value = renamingName;
     renameError.textContent = "";
     renameDialog.showModal();
     renameInput.focus();
     renameInput.select();
-  }));
+  }
   renameGenerate.addEventListener("click", () => {
     if (!globalThis.crypto?.getRandomValues) {
       renameError.textContent = "Generowanie losowej nazwy nie jest dostępne w tej przeglądarce.";
@@ -587,7 +710,7 @@ if (dropzone) {
       else if (!response.ok) throw new Error(`HTTP ${response.status}`);
       else {
         renameDialog.close();
-        location.reload();
+        await refreshList();
       }
     } catch (error) {
       renameError.textContent = `Nie udało się zmienić nazwy: ${error.message}`;

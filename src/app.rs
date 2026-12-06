@@ -4,7 +4,10 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{Html, IntoResponse, Response},
+    response::{
+        Html, IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{delete, get, post, put},
 };
 use chrono::{DateTime, Utc};
@@ -17,12 +20,19 @@ use sqlx::{
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    convert::Infallible,
     env,
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncWriteExt, sync::Mutex as AsyncMutex};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{Mutex as AsyncMutex, broadcast, watch},
+};
 use tower_http::{compression::CompressionLayer, trace::TraceLayer};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -40,6 +50,9 @@ const LOGIN_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 const LOGIN_ATTEMPTS: usize = 10;
 const GROUP_NAME_MAX_CHARS: usize = 100;
+/// How often an open event stream re-checks that its session is still valid.
+const EVENTS_SESSION_CHECK: Duration = Duration::from_secs(60);
+const EVENTS_KEEP_ALIVE: Duration = Duration::from_secs(25);
 /// Inserts a file record placed at the top of the root level; overwriting keeps group and position.
 const UPSERT_FILE: &str = "INSERT INTO files(name, size, mime, uploaded_at, position) VALUES (?, ?, ?, ?, \
     (SELECT COALESCE(MIN(p), 0) - 1 FROM (SELECT position AS p FROM files WHERE group_id IS NULL \
@@ -97,9 +110,32 @@ pub struct AppState {
     sessions: Arc<Mutex<HashMap<String, Session>>>,
     attempts: Arc<Mutex<VecDeque<Instant>>>,
     files_lock: Arc<AsyncMutex<()>>,
+    /// Incremented on every change to files or layout; pushed to open panels over `/_/api/events`.
+    revision: Arc<AtomicU64>,
+    changes: broadcast::Sender<u64>,
+    shutdown: Arc<watch::Sender<bool>>,
 }
 
 impl AppState {
+    /// Ends open event streams so that a graceful shutdown does not wait for them.
+    pub fn shutdown(&self) {
+        self.shutdown.send_replace(true);
+    }
+
+    fn notify_change(&self) {
+        let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        // No open panels is not an error.
+        let _ = self.changes.send(revision);
+    }
+
+    /// Re-synchronizes the database with the disk after a failed operation and tells open panels.
+    async fn reconcile_after_failure(&self, operation: &str) {
+        if let Err(error) = self.reconcile().await {
+            tracing::error!("failed to reconcile after {operation}: {error}");
+        }
+        self.notify_change();
+    }
+
     pub async fn new(config: Config) -> Result<Self, Box<dyn std::error::Error>> {
         config.validate()?;
         tokio::fs::create_dir_all(config.data.join("files")).await?;
@@ -120,6 +156,9 @@ impl AppState {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             attempts: Arc::new(Mutex::new(VecDeque::new())),
             files_lock: Arc::new(AsyncMutex::new(())),
+            revision: Arc::new(AtomicU64::new(0)),
+            changes: broadcast::channel(16).0,
+            shutdown: Arc::new(watch::channel(false).0),
         };
         let mut temporary = tokio::fs::read_dir(state.config.data.join("tmp")).await?;
         while let Some(entry) = temporary.next_entry().await? {
@@ -211,6 +250,7 @@ pub fn router(state: AppState) -> Router {
             "/_/api/upload",
             post(upload).layer(DefaultBodyLimit::disable()),
         )
+        .route("/_/api/events", get(events))
         .route("/_/api/exists", get(exists))
         .route("/_/api/files/{name}", delete(remove).put(rename))
         .route("/_/api/layout", put(layout))
@@ -426,6 +466,84 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     Ok(response)
 }
 
+struct EventStream {
+    state: AppState,
+    session_id: String,
+    changes: broadcast::Receiver<u64>,
+    shutdown: watch::Receiver<bool>,
+    session_check: tokio::time::Interval,
+    initial: bool,
+}
+
+fn session_valid(state: &AppState, id: &str) -> bool {
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get(id)
+        .is_some_and(|s| s.authenticated && s.expires > Instant::now())
+}
+fn revision_event(state: &AppState) -> Result<Event, Infallible> {
+    Ok(Event::default()
+        .event("revision")
+        .data(state.revision.load(Ordering::SeqCst).to_string()))
+}
+
+/// Yields the current revision first, then again after every change, until the session ends or the
+/// server shuts down.
+async fn next_event(mut stream: EventStream) -> Option<(Result<Event, Infallible>, EventStream)> {
+    if *stream.shutdown.borrow() {
+        return None;
+    }
+    if stream.initial {
+        stream.initial = false;
+        return Some((revision_event(&stream.state), stream));
+    }
+    loop {
+        tokio::select! {
+            change = stream.changes.recv() => match change {
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    return Some((revision_event(&stream.state), stream));
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            },
+            _ = stream.session_check.tick() => {
+                if !session_valid(&stream.state, &stream.session_id) {
+                    return None;
+                }
+            }
+            _ = stream.shutdown.changed() => return None,
+        }
+    }
+}
+
+/// Server-Sent Events with the layout revision, so open panels refresh their file list live.
+async fn events(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, AppError> {
+    session(&state, &headers, true)?;
+    let session_id = cookie(&headers).unwrap_or_default().to_owned();
+    let stream = EventStream {
+        changes: state.changes.subscribe(),
+        shutdown: state.shutdown.subscribe(),
+        session_check: tokio::time::interval_at(
+            tokio::time::Instant::now() + EVENTS_SESSION_CHECK,
+            EVENTS_SESSION_CHECK,
+        ),
+        initial: true,
+        session_id,
+        state,
+    };
+    let mut response = Sse::new(futures_util::stream::unfold(stream, next_event))
+        .keep_alive(KeepAlive::new().interval(EVENTS_KEEP_ALIVE))
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    Ok(response)
+}
+
 #[derive(FromRow)]
 struct FileRecord {
     name: String,
@@ -461,6 +579,7 @@ struct IndexTemplate {
     csrf: String,
     entries: Vec<Entry>,
     has_groups: bool,
+    revision: u64,
 }
 
 async fn index(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, AppError> {
@@ -468,6 +587,8 @@ async fn index(State(state): State<AppState>, headers: HeaderMap) -> Result<Resp
         Ok(session) => session,
         Err(_) => return Ok(axum::response::Redirect::to("/_/login").into_response()),
     };
+    // Read before the query: a change during it makes the page look stale, never newer than it is.
+    let revision = state.revision.load(Ordering::SeqCst);
     let records: Vec<FileRecord> = sqlx::query_as(
         "SELECT name, size, uploaded_at, group_id, position FROM files \
          ORDER BY position, uploaded_at DESC, id DESC",
@@ -517,6 +638,7 @@ async fn index(State(state): State<AppState>, headers: HeaderMap) -> Result<Resp
         csrf,
         entries,
         has_groups,
+        revision,
     })?;
     response.headers_mut().insert(
         header::SET_COOKIE,
@@ -693,11 +815,10 @@ async fn upload(
         .execute(&state.db)
         .await;
     if let Err(error) = update {
-        if let Err(reconcile_error) = state.reconcile().await {
-            tracing::error!("failed to reconcile after upload: {reconcile_error}");
-        }
+        state.reconcile_after_failure("upload").await;
         return Err(internal(error));
     }
+    state.notify_change();
     Ok(Json(UploadResult { name, size }))
 }
 
@@ -725,11 +846,10 @@ async fn remove(
         Err(error) => Err(error),
     };
     if let Err(error) = pruned {
-        if let Err(reconcile_error) = state.reconcile().await {
-            tracing::error!("failed to reconcile after deletion: {reconcile_error}");
-        }
+        state.reconcile_after_failure("deletion").await;
         return Err(internal(error));
     }
+    state.notify_change();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -801,8 +921,8 @@ async fn rename(
         if let Err(cleanup_error) = cleanup {
             tracing::error!("failed to clean up destination after rename failure: {cleanup_error}");
         }
-        if reconcile && let Err(reconcile_error) = state.reconcile().await {
-            tracing::error!("failed to reconcile after rename failure: {reconcile_error}");
+        if reconcile {
+            state.reconcile_after_failure("rename failure").await;
         }
         if error.kind() == std::io::ErrorKind::NotFound {
             return Err(AppError(StatusCode::NOT_FOUND, "not_found"));
@@ -828,9 +948,9 @@ async fn rename(
                     "failed to clean up destination after rename database update: {error}"
                 );
             }
-            if let Err(error) = state.reconcile().await {
-                tracing::error!("failed to reconcile after rename database update: {error}");
-            }
+            state
+                .reconcile_after_failure("rename database update")
+                .await;
             return Err(AppError(StatusCode::NOT_FOUND, "not_found"));
         }
         Err(error) => {
@@ -847,14 +967,13 @@ async fn rename(
                     "failed to clean up destination after rename database error: {cleanup_error}"
                 );
             }
-            if recovery_failed && let Err(reconcile_error) = state.reconcile().await {
-                tracing::error!(
-                    "failed to reconcile after rename database error: {reconcile_error}"
-                );
+            if recovery_failed {
+                state.reconcile_after_failure("rename database error").await;
             }
             return Err(internal(error));
         }
     }
+    state.notify_change();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -968,6 +1087,7 @@ async fn layout(
         }
     }
     tx.commit().await.map_err(internal)?;
+    state.notify_change();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -998,6 +1118,99 @@ mod tests {
         format!(
             "--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n--boundary--\r\n"
         )
+    }
+
+    #[tokio::test]
+    async fn live_updates_follow_every_change() {
+        let (_dir, state) = test_state().await;
+        let (id, csrf) = new_session(&state, true);
+        let server = TestServer::new(router(state.clone()));
+        let cookie = format!("{SESSION_COOKIE}={id}");
+        let mut changes = state.changes.subscribe();
+        server
+            .get("/_/api/events")
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+
+        let upload = |name: &'static str, overwrite: u8| {
+            server
+                .post(&format!("/_/api/upload?overwrite={overwrite}"))
+                .add_header(header::COOKIE, &cookie)
+                .add_header(header::ORIGIN, "https://files.example.com")
+                .add_header("x-csrf-token", &csrf)
+                .text(multipart(name, "content"))
+                .content_type("multipart/form-data; boundary=boundary")
+        };
+        upload("a.txt", 0).await.assert_status_ok();
+        assert_eq!(changes.try_recv().unwrap(), 1);
+        upload("a.txt", 0).await.assert_status(StatusCode::CONFLICT);
+        assert!(changes.try_recv().is_err());
+        upload("b.txt", 0).await.assert_status_ok();
+        assert_eq!(changes.try_recv().unwrap(), 2);
+
+        server
+            .put("/_/api/files/a.txt")
+            .add_header(header::COOKIE, &cookie)
+            .add_header(header::ORIGIN, "https://files.example.com")
+            .add_header("x-csrf-token", &csrf)
+            .json(&serde_json::json!({"name": "c.txt"}))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert_eq!(changes.try_recv().unwrap(), 3);
+
+        let layout = |body: serde_json::Value| {
+            server
+                .put("/_/api/layout")
+                .add_header(header::COOKIE, &cookie)
+                .add_header(header::ORIGIN, "https://files.example.com")
+                .add_header("x-csrf-token", &csrf)
+                .json(&body)
+        };
+        layout(
+            serde_json::json!({"items": [{"group": {"name": "G", "files": ["c.txt", "b.txt"]}}]}),
+        )
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+        assert_eq!(changes.try_recv().unwrap(), 4);
+        layout(serde_json::json!({"items": [{"file": "c.txt"}]}))
+            .await
+            .assert_status(StatusCode::CONFLICT);
+        assert!(changes.try_recv().is_err());
+
+        server
+            .delete("/_/api/files/b.txt")
+            .add_header(header::COOKIE, &cookie)
+            .add_header(header::ORIGIN, "https://files.example.com")
+            .add_header("x-csrf-token", &csrf)
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert_eq!(changes.try_recv().unwrap(), 5);
+
+        let page = server.get("/_/").add_header(header::COOKIE, &cookie).await;
+        assert!(
+            page.text()
+                .contains(r#"<meta name="revision" content="5">"#)
+        );
+
+        // The stream starts with the current revision, follows changes and ends on shutdown or
+        // when its session is gone.
+        let stream = |session_id: &str| EventStream {
+            changes: state.changes.subscribe(),
+            shutdown: state.shutdown.subscribe(),
+            session_check: tokio::time::interval(Duration::from_millis(10)),
+            initial: true,
+            session_id: session_id.to_owned(),
+            state: state.clone(),
+        };
+        let (_, live) = next_event(stream(&id)).await.unwrap();
+        state.notify_change();
+        let (_, _live) = next_event(live).await.unwrap();
+        assert!(next_event(stream("missing")).await.is_some());
+        let (_, orphan) = next_event(stream("missing")).await.unwrap();
+        assert!(next_event(orphan).await.is_none());
+        let (_, live) = next_event(stream(&id)).await.unwrap();
+        state.shutdown();
+        assert!(next_event(live).await.is_none());
     }
 
     #[tokio::test]

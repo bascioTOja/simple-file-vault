@@ -637,6 +637,7 @@ dependencies = [
  "axum",
  "axum-test",
  "chrono",
+ "futures-util",
  "hex",
  "mime_guess",
  "percent-encoding",

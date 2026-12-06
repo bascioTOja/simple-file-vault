@@ -17,6 +17,8 @@ search box also looks inside groups. The panel UI is in Polish.
 - Drag-and-drop reordering and virtual groups with live, animated reflow; groups can be renamed and
   collapsed, and start collapsed on every visit.
 - File-type icons (image, video, audio, archive, other) and search across all files, including grouped ones.
+- Live updates: uploads, deletions, renames, reordering and group changes appear in every open panel
+  without reloading the page.
 - Argon2id password hash, CSRF and `Origin` checks on every state-changing request, strict session cookie.
 
 ## How it works
@@ -136,6 +138,19 @@ must contain exactly all files in the database, otherwise the server returns `40
 A group name has 1–100 characters without control characters, and groups cannot be nested. A newly
 uploaded or manually added file goes to the top of the list, overwriting and renaming keep its place, and
 groups without files are removed. Collapsed state lives only in the browser — all groups start collapsed.
+
+## Live updates
+
+Every successful upload, deletion, rename and layout change (and every reconciliation after a failed one)
+increments an in-memory revision number. Open panels listen on `GET /_/api/events`, a Server-Sent Events
+stream that requires a signed-in session but does not extend it. The stream sends the current revision on
+connect and again after each change; a panel that sees a revision different from the one its page was
+rendered with fetches `/_/` again and replaces the file list in place, keeping collapsed groups and the
+search filter. A refresh waits until the user finishes dragging, renaming a group or saving a layout. The
+stream re-checks its session every 60 seconds and closes after sign-out or expiry, sends a keep-alive
+comment every 25 seconds and carries `X-Accel-Buffering: no`, so nginx passes events through without
+buffering; the existing `proxy_read_timeout` needs no change. Events are local to the process, like
+sessions.
 
 ## Backup
 
