@@ -506,6 +506,33 @@ if (dropzone) {
   dropzone.addEventListener("drop", e => {
     e.preventDefault(); dropzone.classList.remove("dragging"); enqueue(e.dataTransfer.files);
   });
+  // Browsers name every pasted screenshot "image.png"; give such files a unique, timestamped name.
+  function pastedName(file, index) {
+    if (!file.type.startsWith("image/") || (file.name && !/^image\.\w+$/i.test(file.name))) return file.name;
+    const fromName = /\.(\w+)$/.exec(file.name || "")?.[1];
+    const fromType = /^image\/([a-z0-9]+)/i.exec(file.type)?.[1]?.replace(/^jpeg$/i, "jpg");
+    const extension = (fromName || fromType || "png").toLowerCase();
+    const now = new Date();
+    const pad = value => String(value).padStart(2, "0");
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    return `wklejone-${stamp}${index ? `-${index + 1}` : ""}.${extension}`;
+  }
+  document.addEventListener("paste", event => {
+    if (drag || document.querySelector("dialog[open]")) return;
+    if (event.target.closest?.("input, textarea, [contenteditable]")) return;
+    const files = [...(event.clipboardData?.files || [])];
+    if (!files.length) return;
+    event.preventDefault();
+    let renamed = 0;
+    const named = files.map(file => {
+      const name = pastedName(file, renamed);
+      if (name === file.name) return file;
+      renamed++;
+      return new File([file], name, {type: file.type, lastModified: file.lastModified});
+    });
+    toast(named.length === 1 ? "Wklejono plik ze schowka." : `Wklejono pliki ze schowka: ${named.length}.`);
+    enqueue(named);
+  });
   document.querySelectorAll(".copy").forEach(button => button.addEventListener("click", async () => {
     try { await navigator.clipboard.writeText(button.dataset.url); toast("Link skopiowany."); }
     catch { toast("Nie udało się skopiować linku."); }
