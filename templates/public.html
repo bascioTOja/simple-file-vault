@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  {% if let Some(link) = link %}
+  <meta name="csrf-token" content="{{ link.csrf }}">
+  <meta name="public-token" content="{{ link.token }}">
+  {% endif %}
+  <title>Prześlij pliki</title>
+  <link rel="icon" href="/_/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/_/static/app.css">
+  <script src="/_/static/app.js" defer></script>
+</head>
+<body class="public-page">
+  <main class="container">
+    <header><div><h1>Prześlij pliki</h1><p>Pliki trafią do właściciela tej strony.</p></div></header>
+    {% if let Some(link) = link %}
+    <section id="dropzone" class="dropzone">
+      <h2>Przeciągnij pliki tutaj</h2>
+      <p>lub wybierz je z urządzenia albo wklej ze schowka (Ctrl+V)</p>
+      <label class="button" for="files">Wybierz pliki</label>
+      <input id="files" type="file" multiple hidden>
+    </section>
+    <section id="public-limits" class="public-limits" aria-live="polite"
+      data-used-files="{{ link.used_files }}" data-max-files="{% if let Some(max) = link.max_files %}{{ max }}{% endif %}"
+      data-used-bytes="{{ link.used_bytes }}" data-max-bytes="{% if let Some(max) = link.max_bytes %}{{ max }}{% endif %}">
+      <p id="public-limit-files"></p>
+      <p id="public-limit-bytes"></p>
+      <p id="public-limit-reached" class="form-error" hidden>Limit tego linku został wyczerpany.</p>
+    </section>
+    <section id="queue" aria-live="polite"></section>
+    {% else %}
+    <section class="card public-inactive">
+      <h2>Link jest nieaktywny</h2>
+      <p>Ten link wygasł lub został usunięty. Poproś o nowy.</p>
+    </section>
+    {% endif %}
+  </main>
+  <div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

@@ -10,7 +10,7 @@ use axum::{
     },
     routing::{delete, get, post, put},
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,20 @@ const UPSERT_FILE: &str = "INSERT INTO files(name, size, mime, uploaded_at, posi
     ON CONFLICT(name) DO UPDATE SET size=excluded.size, mime=excluded.mime, uploaded_at=excluded.uploaded_at";
 const PRUNE_GROUPS: &str = "DELETE FROM file_groups WHERE id NOT IN \
     (SELECT group_id FROM files WHERE group_id IS NOT NULL)";
+/// Length of the token in a public upload link (`/_/?p=<token>`), from `[A-Za-z0-9]` (~59 bits).
+const PUBLIC_TOKEN_LEN: usize = 10;
+/// How many `name (n).ext` variants a public upload tries before giving up on a name conflict.
+const PUBLIC_NAME_ATTEMPTS: u32 = 99;
+/// Selects the columns of `PublicLink`; a macro because SQLx accepts only static query strings.
+macro_rules! public_link_select {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, token, csrf, group_name, created_at, expires_at, max_files, max_bytes, \
+             used_files, used_bytes FROM public_links ",
+            $rest
+        )
+    };
+}
 
 #[derive(Clone)]
 pub struct Config {
@@ -254,6 +268,12 @@ pub fn router(state: AppState) -> Router {
         .route("/_/api/exists", get(exists))
         .route("/_/api/files/{name}", delete(remove).put(rename))
         .route("/_/api/layout", put(layout))
+        .route("/_/api/public-links", post(create_public_link))
+        .route("/_/api/public-links/{token}", delete(delete_public_link))
+        .route(
+            "/_/api/public/upload",
+            post(public_upload).layer(DefaultBodyLimit::disable()),
+        )
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -280,6 +300,27 @@ fn random_token() -> String {
         .try_fill_bytes(&mut bytes)
         .expect("operating system random number generator failed");
     hex::encode(bytes)
+}
+/// Short alphanumeric token for public links; rejection sampling keeps every character equally likely.
+fn public_token() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut token = String::with_capacity(PUBLIC_TOKEN_LEN);
+    while token.len() < PUBLIC_TOKEN_LEN {
+        let mut bytes = [0; 32];
+        SysRng
+            .try_fill_bytes(&mut bytes)
+            .expect("operating system random number generator failed");
+        for byte in bytes {
+            if token.len() < PUBLIC_TOKEN_LEN && usize::from(byte) < ALPHABET.len() * 4 {
+                token.push(char::from(ALPHABET[usize::from(byte) % ALPHABET.len()]));
+            }
+        }
+    }
+    token
+}
+/// Current UTC time in the fixed format used for comparable timestamps in SQLite.
+fn now_utc() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 fn cookie(headers: &HeaderMap) -> Option<&str> {
     headers
@@ -573,6 +614,16 @@ enum Entry {
     File(FileView),
     Group(GroupView),
 }
+struct LinkView {
+    token: String,
+    url: String,
+    created_at: String,
+    expires_at: Option<String>,
+    used_files: i64,
+    max_files: Option<i64>,
+    used_bytes: i64,
+    max_bytes: Option<i64>,
+}
 #[derive(Template)]
 #[template(path = "index.html")]
 struct IndexTemplate {
@@ -580,9 +631,22 @@ struct IndexTemplate {
     entries: Vec<Entry>,
     has_groups: bool,
     revision: u64,
+    links: Vec<LinkView>,
 }
 
-async fn index(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, AppError> {
+#[derive(Deserialize)]
+struct IndexQuery {
+    p: Option<String>,
+}
+
+async fn index(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<IndexQuery>,
+) -> Result<Response, AppError> {
+    if let Some(token) = query.p {
+        return public_page(&state, &token).await;
+    }
     let (id, csrf) = match refresh_session(&state, &headers) {
         Ok(session) => session,
         Err(_) => return Ok(axum::response::Redirect::to("/_/login").into_response()),
@@ -634,11 +698,30 @@ async fn index(State(state): State<AppState>, headers: HeaderMap) -> Result<Resp
     }
     entries.sort_by_key(|(position, _)| *position);
     let entries = entries.into_iter().map(|(_, entry)| entry).collect();
+    prune_expired_links(&state).await.map_err(internal)?;
+    let links: Vec<PublicLink> = sqlx::query_as(public_link_select!("ORDER BY id DESC"))
+        .fetch_all(&state.db)
+        .await
+        .map_err(internal)?;
+    let links = links
+        .into_iter()
+        .map(|link| LinkView {
+            url: public_url(&state, &link.token),
+            token: link.token,
+            created_at: link.created_at,
+            expires_at: link.expires_at,
+            used_files: link.used_files,
+            max_files: link.max_files,
+            used_bytes: link.used_bytes,
+            max_bytes: link.max_bytes,
+        })
+        .collect();
     let mut response = page(IndexTemplate {
         csrf,
         entries,
         has_groups,
         revision,
+        links,
     })?;
     response.headers_mut().insert(
         header::SET_COOKIE,
@@ -729,18 +812,13 @@ impl Drop for TempFile {
     }
 }
 
-async fn upload(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<UploadQuery>,
-    mut multipart: Multipart,
-) -> Result<Json<UploadResult>, AppError> {
-    authorize_write(&state, &headers)?;
-    let overwrite = match query.overwrite.unwrap_or(0) {
-        0 => false,
-        1 => true,
-        _ => return Err(bad_request()),
-    };
+/// Streams the single `file` field of a multipart body to `DATA_DIR/tmp`. Stops with
+/// `413 limit_exceeded` as soon as more than `cap` bytes arrive.
+async fn receive_upload(
+    state: &AppState,
+    multipart: &mut Multipart,
+    cap: Option<u64>,
+) -> Result<(String, TempFile, u64), AppError> {
     let mut field = multipart
         .next_field()
         .await
@@ -772,10 +850,13 @@ async fn upload(
         tracing::warn!("invalid multipart body: {e}");
         AppError(StatusCode::BAD_REQUEST, "invalid_multipart")
     })? {
-        file.write_all(&chunk).await.map_err(internal)?;
         size = size
             .checked_add(chunk.len() as u64)
             .ok_or_else(bad_request)?;
+        if cap.is_some_and(|cap| size > cap) {
+            return Err(AppError(StatusCode::PAYLOAD_TOO_LARGE, "limit_exceeded"));
+        }
+        file.write_all(&chunk).await.map_err(internal)?;
     }
     file.flush().await.map_err(internal)?;
     drop(file);
@@ -791,6 +872,22 @@ async fn upload(
     {
         return Err(bad_request());
     }
+    Ok((name, temp, size))
+}
+
+async fn upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<UploadQuery>,
+    mut multipart: Multipart,
+) -> Result<Json<UploadResult>, AppError> {
+    authorize_write(&state, &headers)?;
+    let overwrite = match query.overwrite.unwrap_or(0) {
+        0 => false,
+        1 => true,
+        _ => return Err(bad_request()),
+    };
+    let (name, temp, size) = receive_upload(&state, &mut multipart, None).await?;
     let size_db = i64::try_from(size).map_err(|_| bad_request())?;
     let _guard = state.files_lock.lock().await;
     let target = state.config.data.join("files").join(&name);
@@ -1089,6 +1186,355 @@ async fn layout(
     tx.commit().await.map_err(internal)?;
     state.notify_change();
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(FromRow)]
+struct PublicLink {
+    id: i64,
+    token: String,
+    csrf: String,
+    group_name: String,
+    created_at: String,
+    expires_at: Option<String>,
+    max_files: Option<i64>,
+    max_bytes: Option<i64>,
+    used_files: i64,
+    used_bytes: i64,
+}
+
+impl PublicLink {
+    fn remaining_files(&self) -> Option<i64> {
+        self.max_files.map(|max| (max - self.used_files).max(0))
+    }
+    fn remaining_bytes(&self) -> Option<i64> {
+        self.max_bytes.map(|max| (max - self.used_bytes).max(0))
+    }
+}
+
+fn public_url(state: &AppState, token: &str) -> String {
+    format!("{}/_/?p={token}", state.config.origin)
+}
+
+/// Returns the link with this token if it exists and has not expired.
+async fn active_link(state: &AppState, token: &str) -> Result<Option<PublicLink>, AppError> {
+    sqlx::query_as(public_link_select!(
+        "WHERE token = ? AND (expires_at IS NULL OR expires_at > ?)"
+    ))
+    .bind(token)
+    .bind(now_utc())
+    .fetch_optional(&state.db)
+    .await
+    .map_err(internal)
+}
+
+/// Removes expired links. Their files stay where they are, only detached from the link.
+async fn prune_expired_links(state: &AppState) -> Result<(), sqlx::Error> {
+    let now = now_utc();
+    let mut tx = state.db.begin().await?;
+    sqlx::query(
+        "UPDATE files SET public_link_id = NULL WHERE public_link_id IN \
+         (SELECT id FROM public_links WHERE expires_at <= ?)",
+    )
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM public_links WHERE expires_at <= ?")
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateLinkRequest {
+    max_files: Option<u32>,
+    max_mb: Option<u32>,
+    expires_hours: Option<u32>,
+    utc_offset_minutes: i32,
+}
+#[derive(Serialize)]
+struct CreateLinkResult {
+    token: String,
+    url: String,
+}
+
+async fn create_public_link(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateLinkRequest>,
+) -> Result<(StatusCode, Json<CreateLinkResult>), AppError> {
+    authorize_write(&state, &headers)?;
+    if [request.max_files, request.max_mb, request.expires_hours].contains(&Some(0)) {
+        return Err(bad_request());
+    }
+    let offset = request
+        .utc_offset_minutes
+        .checked_mul(60)
+        .filter(|seconds| seconds.abs() <= 14 * 60 * 60)
+        .and_then(FixedOffset::east_opt)
+        .ok_or_else(bad_request)?;
+    let now = Utc::now();
+    let expires_at = match request.expires_hours {
+        Some(hours) => Some(
+            now.checked_add_signed(chrono::TimeDelta::hours(i64::from(hours)))
+                .ok_or_else(bad_request)?
+                .to_rfc3339_opts(SecondsFormat::Secs, true),
+        ),
+        None => None,
+    };
+    let max_bytes = request.max_mb.map(|mb| i64::from(mb) * 1024 * 1024);
+    let token = public_token();
+    let group_name = format!(
+        "{token} - {}",
+        now.with_timezone(&offset).format("%Y-%m-%d")
+    );
+    sqlx::query(
+        "INSERT INTO public_links(token, csrf, group_name, created_at, expires_at, max_files, \
+         max_bytes) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&token)
+    .bind(random_token())
+    .bind(group_name)
+    .bind(now.to_rfc3339_opts(SecondsFormat::Secs, true))
+    .bind(expires_at)
+    .bind(request.max_files.map(i64::from))
+    .bind(max_bytes)
+    .execute(&state.db)
+    .await
+    .map_err(internal)?;
+    state.notify_change();
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateLinkResult {
+            url: public_url(&state, &token),
+            token,
+        }),
+    ))
+}
+
+async fn delete_public_link(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Result<StatusCode, AppError> {
+    authorize_write(&state, &headers)?;
+    let mut tx = state.db.begin().await.map_err(internal)?;
+    sqlx::query(
+        "UPDATE files SET public_link_id = NULL WHERE public_link_id IN \
+         (SELECT id FROM public_links WHERE token = ?)",
+    )
+    .bind(&token)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?;
+    let deleted = sqlx::query("DELETE FROM public_links WHERE token = ?")
+        .bind(&token)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    if deleted.rows_affected() == 0 {
+        return Err(AppError(StatusCode::NOT_FOUND, "not_found"));
+    }
+    tx.commit().await.map_err(internal)?;
+    state.notify_change();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+struct PublicView {
+    token: String,
+    csrf: String,
+    used_files: i64,
+    max_files: Option<i64>,
+    used_bytes: i64,
+    max_bytes: Option<i64>,
+}
+#[derive(Template)]
+#[template(path = "public.html")]
+struct PublicTemplate {
+    link: Option<PublicView>,
+}
+
+/// The upload page behind a public link. It never touches the owner's session cookie.
+async fn public_page(state: &AppState, token: &str) -> Result<Response, AppError> {
+    let link = active_link(state, token).await?.map(|link| PublicView {
+        token: link.token,
+        csrf: link.csrf,
+        used_files: link.used_files,
+        max_files: link.max_files,
+        used_bytes: link.used_bytes,
+        max_bytes: link.max_bytes,
+    });
+    let found = link.is_some();
+    let mut response = page(PublicTemplate { link })?;
+    if !found {
+        *response.status_mut() = StatusCode::NOT_FOUND;
+    }
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct PublicQuery {
+    p: String,
+}
+#[derive(Serialize)]
+struct PublicUploadResult {
+    name: String,
+    size: u64,
+    remaining_files: Option<i64>,
+    remaining_bytes: Option<i64>,
+}
+
+fn link_not_found() -> AppError {
+    AppError(StatusCode::NOT_FOUND, "link_not_found")
+}
+fn file_limit() -> AppError {
+    AppError(StatusCode::FORBIDDEN, "file_limit")
+}
+
+/// Publishes `source` under `name`, or `stem (n).ext` if taken; never replaces an existing file.
+async fn link_unique_name(source: &FsPath, dir: &FsPath, name: &str) -> Result<String, AppError> {
+    let (stem, extension) = match name.rfind('.') {
+        Some(index) if index > 0 => name.split_at(index),
+        _ => (name, ""),
+    };
+    for attempt in 1..=PUBLIC_NAME_ATTEMPTS {
+        let candidate = if attempt == 1 {
+            name.to_owned()
+        } else {
+            format!("{stem} ({attempt}){extension}")
+        };
+        if valid_name(&candidate).as_deref() != Ok(candidate.as_str()) {
+            continue;
+        }
+        match tokio::fs::hard_link(source, dir.join(&candidate)).await {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(internal(e)),
+        }
+    }
+    Err(AppError(StatusCode::CONFLICT, "exists"))
+}
+
+/// Counts the upload against the link's limits and records the file in the link's group, all in one
+/// transaction. Returns the updated counters, or `None` when a limit or the expiry no longer allows it.
+async fn record_public_upload(
+    state: &AppState,
+    link: &PublicLink,
+    name: &str,
+    size: i64,
+) -> Result<Option<(i64, i64)>, sqlx::Error> {
+    let mut tx = state.db.begin().await?;
+    let counters: Option<(i64, i64)> = sqlx::query_as(
+        "UPDATE public_links SET used_files = used_files + 1, used_bytes = used_bytes + ?1 \
+         WHERE id = ?2 AND (expires_at IS NULL OR expires_at > ?3) \
+         AND (max_files IS NULL OR used_files < max_files) \
+         AND (max_bytes IS NULL OR used_bytes + ?1 <= max_bytes) \
+         RETURNING used_files, used_bytes",
+    )
+    .bind(size)
+    .bind(link.id)
+    .bind(now_utc())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(counters) = counters else {
+        return Ok(None);
+    };
+    // Layout changes recreate groups, so the link's group is found through its files.
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT group_id FROM files WHERE public_link_id = ? AND group_id IS NOT NULL LIMIT 1",
+    )
+    .bind(link.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let group_id: i64 = match existing {
+        Some(id) => id,
+        None => {
+            sqlx::query_scalar(
+                "INSERT INTO file_groups(name, position) VALUES (?, \
+                 (SELECT COALESCE(MIN(p), 0) - 1 FROM (SELECT position AS p FROM files \
+                 WHERE group_id IS NULL UNION ALL SELECT position FROM file_groups))) RETURNING id",
+            )
+            .bind(&link.group_name)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+    };
+    sqlx::query(
+        "INSERT INTO files(name, size, mime, uploaded_at, group_id, position, public_link_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(position), -1) + 1 FROM files \
+         WHERE group_id = ?5), ?6) \
+         ON CONFLICT(name) DO UPDATE SET size = excluded.size, mime = excluded.mime, \
+         uploaded_at = excluded.uploaded_at, group_id = excluded.group_id, \
+         position = excluded.position, public_link_id = excluded.public_link_id",
+    )
+    .bind(name)
+    .bind(size)
+    .bind(mime(name))
+    .bind(Utc::now().to_rfc3339())
+    .bind(group_id)
+    .bind(link.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(counters))
+}
+
+/// Upload through a public link: never overwrites, groups files per link and enforces its limits.
+async fn public_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<PublicQuery>,
+    mut multipart: Multipart,
+) -> Result<Json<PublicUploadResult>, AppError> {
+    check_origin(&state, &headers)?;
+    let link = active_link(&state, &query.p)
+        .await?
+        .ok_or_else(link_not_found)?;
+    if headers.get("x-csrf-token").and_then(|v| v.to_str().ok()) != Some(link.csrf.as_str()) {
+        return Err(AppError(StatusCode::FORBIDDEN, "invalid_csrf"));
+    }
+    if link.remaining_files() == Some(0) {
+        return Err(file_limit());
+    }
+    let cap = link
+        .remaining_bytes()
+        .map(|bytes| u64::try_from(bytes).unwrap_or(0));
+    let (name, temp, size) = receive_upload(&state, &mut multipart, cap).await?;
+    let size_db = i64::try_from(size).map_err(|_| bad_request())?;
+    let _guard = state.files_lock.lock().await;
+    let files_dir = state.config.data.join("files");
+    let name = link_unique_name(&temp.0, &files_dir, &name).await?;
+    let recorded = record_public_upload(&state, &link, &name, size_db).await;
+    let counters = match recorded {
+        Ok(Some(counters)) => counters,
+        Ok(None) | Err(_) => {
+            let cleanup = tokio::fs::remove_file(files_dir.join(&name)).await;
+            if let Err(error) = &cleanup {
+                tracing::error!("failed to remove rejected public upload: {error}");
+            }
+            if let Err(error) = recorded {
+                state.reconcile_after_failure("public upload").await;
+                return Err(internal(error));
+            }
+            if cleanup.is_err() {
+                state.reconcile_after_failure("public upload").await;
+            }
+            return Err(match active_link(&state, &query.p).await? {
+                None => link_not_found(),
+                Some(current) if current.remaining_files() == Some(0) => file_limit(),
+                Some(_) => AppError(StatusCode::PAYLOAD_TOO_LARGE, "limit_exceeded"),
+            });
+        }
+    };
+    state.notify_change();
+    let (used_files, used_bytes) = counters;
+    Ok(Json(PublicUploadResult {
+        name,
+        size,
+        remaining_files: link.max_files.map(|max| (max - used_files).max(0)),
+        remaining_bytes: link.max_bytes.map(|max| (max - used_bytes).max(0)),
+    }))
 }
 
 #[cfg(test)]
@@ -1868,6 +2314,250 @@ mod tests {
             text.contains("id=\"toggle-all-groups\" type=\"button\" class=\"secondary\" hidden")
         );
         drop(dir);
+    }
+
+    #[tokio::test]
+    async fn public_links_upload_with_limits_and_groups() {
+        let (dir, state) = test_state().await;
+        let (id, csrf) = new_session(&state, true);
+        let server = TestServer::new(router(state.clone()));
+        let cookie = format!("{SESSION_COOKIE}={id}");
+        let origin = "https://files.example.com";
+        let files_dir = dir.path().join("files");
+        let mut changes = state.changes.subscribe();
+
+        let create = |body: serde_json::Value| {
+            server
+                .post("/_/api/public-links")
+                .add_header(header::COOKIE, &cookie)
+                .add_header(header::ORIGIN, origin)
+                .add_header("x-csrf-token", &csrf)
+                .json(&body)
+        };
+        server
+            .post("/_/api/public-links")
+            .add_header(header::ORIGIN, origin)
+            .json(&serde_json::json!({"utc_offset_minutes": 60}))
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+        server
+            .post("/_/api/public-links")
+            .add_header(header::COOKIE, &cookie)
+            .add_header(header::ORIGIN, origin)
+            .json(&serde_json::json!({"utc_offset_minutes": 60}))
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        create(serde_json::json!({"max_files": 0, "utc_offset_minutes": 60}))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+        create(serde_json::json!({"utc_offset_minutes": 2000}))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+        let created = create(serde_json::json!({
+            "max_files": 3, "max_mb": 1, "expires_hours": 24, "utc_offset_minutes": 60
+        }))
+        .await;
+        created.assert_status(StatusCode::CREATED);
+        let created = created.json::<serde_json::Value>();
+        let token = created["token"].as_str().unwrap().to_owned();
+        assert_eq!(token.len(), PUBLIC_TOKEN_LEN);
+        assert!(token.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert_eq!(
+            created["url"],
+            format!("https://files.example.com/_/?p={token}")
+        );
+        assert_eq!(changes.try_recv().unwrap(), 1);
+        let link_csrf: String = sqlx::query_scalar("SELECT csrf FROM public_links WHERE token = ?")
+            .bind(&token)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        let group_name = format!(
+            "{token} - {}",
+            Utc::now()
+                .with_timezone(&FixedOffset::east_opt(3600).unwrap())
+                .format("%Y-%m-%d")
+        );
+
+        let panel = server.get("/_/").add_header(header::COOKIE, &cookie).await;
+        assert!(panel.text().contains(&format!("data-token=\"{token}\"")));
+        assert!(!panel.text().contains(&link_csrf));
+
+        // The public page needs no session and leaves the owner's cookie alone.
+        let public = server.get(&format!("/_/?p={token}")).await;
+        public.assert_status_ok();
+        assert!(public.maybe_header(header::SET_COOKIE).is_none());
+        assert!(public.text().contains(&link_csrf));
+        assert!(public.text().contains("data-max-files=\"3\""));
+        assert!(public.text().contains("data-max-bytes=\"1048576\""));
+        assert!(!public.text().contains(&csrf));
+        let missing = server.get("/_/?p=missing").await;
+        missing.assert_status(StatusCode::NOT_FOUND);
+        assert!(missing.text().contains("Link jest nieaktywny"));
+
+        let public_upload = |token: &str, link_csrf: &str, origin: &str, name: &str, body: &str| {
+            server
+                .post(&format!("/_/api/public/upload?p={token}"))
+                .add_header(header::ORIGIN, origin)
+                .add_header("x-csrf-token", link_csrf)
+                .text(multipart(name, body))
+                .content_type("multipart/form-data; boundary=boundary")
+        };
+        public_upload(&token, &link_csrf, "https://evil.example", "a.txt", "x")
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        public_upload(&token, &csrf, origin, "a.txt", "x")
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        public_upload("missing", &link_csrf, origin, "a.txt", "x")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+
+        tokio::fs::write(files_dir.join("a.txt"), b"owner")
+            .await
+            .unwrap();
+        state.reconcile().await.unwrap();
+        let first = public_upload(&token, &link_csrf, origin, "a.txt", "first").await;
+        first.assert_status_ok();
+        let first = first.json::<serde_json::Value>();
+        assert_eq!(first["name"], "a (2).txt");
+        assert_eq!(first["remaining_files"], 2);
+        assert_eq!(first["remaining_bytes"], 1024 * 1024 - 5);
+        assert_eq!(
+            tokio::fs::read(files_dir.join("a.txt")).await.unwrap(),
+            b"owner"
+        );
+        assert_eq!(
+            tokio::fs::read(files_dir.join("a (2).txt")).await.unwrap(),
+            b"first"
+        );
+        let group_of = |name: &'static str| {
+            let db = state.db.clone();
+            async move {
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT g.name FROM files f LEFT JOIN file_groups g ON g.id = f.group_id \
+                     WHERE f.name = ?",
+                )
+                .bind(name)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(group_of("a (2).txt").await, Some(group_name.clone()));
+        assert_eq!(group_of("a.txt").await, None);
+
+        // A layout save recreates groups; the next upload still joins the link's group.
+        server
+            .put("/_/api/layout")
+            .add_header(header::COOKIE, &cookie)
+            .add_header(header::ORIGIN, origin)
+            .add_header("x-csrf-token", &csrf)
+            .json(&serde_json::json!({"items": [
+                {"file": "a.txt"},
+                {"group": {"name": "Renamed", "files": ["a (2).txt"]}}
+            ]}))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        public_upload(&token, &link_csrf, origin, "b.txt", "second")
+            .await
+            .assert_status_ok();
+        assert_eq!(group_of("b.txt").await.as_deref(), Some("Renamed"));
+        let page = server.get("/_/").add_header(header::COOKIE, &cookie).await;
+        let text = page.text();
+        assert!(text.find("a (2).txt").unwrap() < text.find("b.txt").unwrap());
+
+        // The byte limit stops the stream and leaves nothing behind.
+        let large = "x".repeat(1024 * 1024);
+        let rejected = public_upload(&token, &link_csrf, origin, "big.txt", &large).await;
+        rejected.assert_status(StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!files_dir.join("big.txt").exists());
+        assert!(
+            std::fs::read_dir(dir.path().join("tmp"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        public_upload(&token, &link_csrf, origin, "c.txt", "third")
+            .await
+            .assert_status_ok();
+        let limited = public_upload(&token, &link_csrf, origin, "d.txt", "fourth").await;
+        limited.assert_status(StatusCode::FORBIDDEN);
+        assert_eq!(limited.json::<serde_json::Value>()["error"], "file_limit");
+        assert!(!files_dir.join("d.txt").exists());
+
+        // Deleting the link keeps its files and detaches them.
+        server
+            .delete(&format!("/_/api/public-links/{token}"))
+            .add_header(header::COOKIE, &cookie)
+            .add_header(header::ORIGIN, origin)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        let mut changes = state.changes.subscribe();
+        server
+            .delete(&format!("/_/api/public-links/{token}"))
+            .add_header(header::COOKIE, &cookie)
+            .add_header(header::ORIGIN, origin)
+            .add_header("x-csrf-token", &csrf)
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert!(changes.try_recv().is_ok());
+        server
+            .delete(&format!("/_/api/public-links/{token}"))
+            .add_header(header::COOKIE, &cookie)
+            .add_header(header::ORIGIN, origin)
+            .add_header("x-csrf-token", &csrf)
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        public_upload(&token, &link_csrf, origin, "e.txt", "late")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        assert!(files_dir.join("c.txt").exists());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM files WHERE public_link_id IS NOT NULL"
+            )
+            .fetch_one(&state.db)
+            .await
+            .unwrap(),
+            0
+        );
+
+        // An expired link stops working and disappears from the panel.
+        let unlimited = create(serde_json::json!({"utc_offset_minutes": -300}))
+            .await
+            .json::<serde_json::Value>();
+        let expired = unlimited["token"].as_str().unwrap().to_owned();
+        let expired_csrf: String =
+            sqlx::query_scalar("SELECT csrf FROM public_links WHERE token = ?")
+                .bind(&expired)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        let public = server.get(&format!("/_/?p={expired}")).await;
+        public.assert_status_ok();
+        assert!(public.text().contains("data-max-files=\"\""));
+        sqlx::query("UPDATE public_links SET expires_at = '2020-01-01T00:00:00Z' WHERE token = ?")
+            .bind(&expired)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        server
+            .get(&format!("/_/?p={expired}"))
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        public_upload(&expired, &expired_csrf, origin, "f.txt", "late")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        let panel = server.get("/_/").add_header(header::COOKIE, &cookie).await;
+        assert!(!panel.text().contains(&format!("data-token=\"{expired}\"")));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM public_links")
+                .fetch_one(&state.db)
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

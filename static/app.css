@@ -75,7 +75,26 @@ input[type=password], input[type=text], input[type=search] { font: inherit; bord
 .file-search { display: grid; gap: .35rem; max-width: 32rem; margin-bottom: .75rem; }
 dialog { color: var(--text); border: 1px solid var(--border); padding: 1.5rem; max-width: min(90vw, 450px); }
 dialog::backdrop { background: #000a; }
-#rename-error { color: #e85e6d; min-height: 1.2em; margin: 0; }
+#rename-error, .form-error { color: #e85e6d; min-height: 1.2em; margin: 0; }
+input[type=number], select { font: inherit; border: 1px solid var(--border); border-radius: .5rem; padding: .75rem; color: var(--text); background: var(--bg); width: 100%; }
+.inline-fields { display: flex; gap: .5rem; }
+.inline-fields select { width: auto; }
+header { align-items: flex-start; }
+.header-side { display: grid; justify-items: end; gap: .6rem; max-width: 22rem; }
+.header-buttons { display: flex; gap: .5rem; flex-wrap: wrap; justify-content: flex-end; }
+.public-link-list { list-style: none; margin: 0; padding: .25rem .75rem; background: var(--panel); border: 1px solid var(--border); border-radius: .75rem; width: 100%; max-height: 16rem; overflow-y: auto; }
+.public-link-list[hidden] { display: none; }
+.public-link-list li { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .45rem 0; border-bottom: 1px solid var(--border); }
+.public-link-list li:last-child { border-bottom: 0; }
+.public-link-list .link-info { display: grid; gap: .1rem; min-width: 0; font-size: .8rem; }
+.public-link-list .actions { flex-wrap: nowrap; gap: .35rem; }
+.public-link-list .icon-button { width: 2rem; height: 2rem; }
+.public-link-list .icon-button svg { width: 1rem; height: 1rem; }
+.public-limits { margin: -1.5rem 0 2rem; text-align: center; }
+.public-limits p { margin: .25rem 0; }
+.dropzone.disabled { opacity: .5; }
+.upload-row.failed span { color: #e85e6d; }
+.public-inactive { padding: 2rem; text-align: center; }
 #toast { position: fixed; bottom: 1.5rem; right: 1.5rem; background: var(--text); color: var(--bg); padding: .8rem 1rem; border-radius: .65rem; opacity: 0; pointer-events: none; transition: opacity .2s; }
 #toast.visible { opacity: 1; }
 @media (max-width: 600px) {
@@ -83,4 +102,7 @@ dialog::backdrop { background: #000a; }
   .icon-button { width: 2.3rem; height: 2.3rem; }
   .group-files { margin-left: .5rem; padding-left: .75rem; }
   .container { padding-top: 1.5rem; }
+  header { flex-direction: column; }
+  .header-side { justify-items: stretch; max-width: none; width: 100%; }
+  .header-buttons { justify-content: flex-start; }
 }

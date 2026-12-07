@@ -26,7 +26,30 @@
   </div>
   {% endmacro %}
   <main class="container">
-    <header><div><h1>Twoje pliki</h1><p>Przesyłaj i udostępniaj pliki.</p></div><button id="logout" class="secondary">Wyloguj</button></header>
+    <header>
+      <div><h1>Twoje pliki</h1><p>Przesyłaj i udostępniaj pliki.</p></div>
+      <div class="header-side">
+        <div class="header-buttons">
+          <button id="new-public-link" type="button" class="secondary">Nowy link publiczny</button>
+          <button id="logout" class="secondary">Wyloguj</button>
+        </div>
+        <ul id="public-link-list" class="public-link-list" aria-label="Aktywne linki publiczne"{% if links.is_empty() %} hidden{% endif %}>
+          {% for link in links %}
+          <li data-token="{{ link.token }}">
+            <div class="link-info">
+              <code>{{ link.token }}</code>
+              <small>{{ link.used_files }}{% if let Some(max) = link.max_files %} / {{ max }}{% endif %} plików · <span class="size" data-size="{{ link.used_bytes }}">{{ link.used_bytes }} B</span>{% if let Some(max) = link.max_bytes %} / <span class="size" data-size="{{ max }}">{{ max }} B</span>{% endif %}</small>
+              <small>{% if let Some(expires) = link.expires_at %}do <time datetime="{{ expires }}">{{ expires }}</time>{% else %}bez terminu{% endif %} · utworzono <time datetime="{{ link.created_at }}">{{ link.created_at }}</time></small>
+            </div>
+            <div class="actions">
+              <button type="button" class="secondary link-copy icon-button" data-url="{{ link.url }}" title="Kopiuj link publiczny" aria-label="Kopiuj link publiczny {{ link.token }}"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-link"/></svg></button>
+              <button type="button" class="secondary danger link-delete icon-button" data-token="{{ link.token }}" title="Usuń link publiczny" aria-label="Usuń link publiczny {{ link.token }}"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-trash"/></svg></button>
+            </div>
+          </li>
+          {% endfor %}
+        </ul>
+      </div>
+    </header>
     <section id="dropzone" class="dropzone">
       <h2>Przeciągnij pliki tutaj</h2>
       <p>lub wybierz je z urządzenia albo wklej ze schowka (Ctrl+V)</p>
@@ -118,6 +141,29 @@
       <div class="actions">
         <button id="rename-cancel" type="button" class="secondary">Anuluj</button>
         <button id="rename-submit" type="submit">Zapisz</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="public-link-dialog">
+    <form id="public-link-form" method="dialog">
+      <h2>Nowy link publiczny</h2>
+      <p>Każdy, kto zna link, może przesłać pliki. Puste pole oznacza brak limitu.</p>
+      <label for="public-max-files">Maksymalna liczba plików</label>
+      <input id="public-max-files" name="max_files" type="number" min="1" step="1" inputmode="numeric" autocomplete="off">
+      <label for="public-max-mb">Maksymalny rozmiar łącznie (MB)</label>
+      <input id="public-max-mb" name="max_mb" type="number" min="1" step="1" inputmode="numeric" autocomplete="off">
+      <label for="public-expires">Ważny przez</label>
+      <div class="inline-fields">
+        <input id="public-expires" name="expires" type="number" min="1" step="1" inputmode="numeric" autocomplete="off">
+        <select id="public-expires-unit" name="expires_unit" aria-label="Jednostka czasu ważności">
+          <option value="1">godzin</option>
+          <option value="24" selected>dni</option>
+        </select>
+      </div>
+      <p id="public-link-error" class="form-error" role="alert" aria-live="polite"></p>
+      <div class="actions">
+        <button id="public-link-cancel" type="button" class="secondary">Anuluj</button>
+        <button id="public-link-submit" type="submit">Utwórz i skopiuj</button>
       </div>
     </form>
   </dialog>

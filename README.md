@@ -19,6 +19,8 @@ search box also looks inside groups. The panel UI is in Polish.
 - File-type icons (image, video, audio, archive, other) and search across all files, including grouped ones.
 - Live updates: uploads, deletions, renames, reordering and group changes appear in every open panel
   without reloading the page.
+- Temporary public upload links (`/_/?p=<token>`) with optional file-count, size and expiry limits; files
+  sent through a link land in their own group.
 - Argon2id password hash, CSRF and `Origin` checks on every state-changing request, strict session cookie.
 
 ## How it works
@@ -138,6 +140,34 @@ must contain exactly all files in the database, otherwise the server returns `40
 A group name has 1–100 characters without control characters, and groups cannot be nested. A newly
 uploaded or manually added file goes to the top of the list, overwriting and renaming keep its place, and
 groups without files are removed. Collapsed state lives only in the browser — all groups start collapsed.
+
+## Public upload links
+
+The **Nowy link publiczny** button in the top-right corner of the panel creates a link of the form
+`https://files.example.com/_/?p=<token>`, where the token has 10 random characters from `[A-Za-z0-9]`.
+Optional limits are set when the link is created: the maximum number of files, the maximum total size in MB
+(1 MB = 1024² bytes) and how long the link stays valid (hours or days). Active links are listed under the
+button with their usage (used / max) and can be copied or deleted there; deleting a link, or its expiry,
+never deletes files already sent through it. Links are stored in SQLite (`public_links`) and survive
+restarts; expired links are removed when the panel is opened.
+
+The page behind a link needs no sign-in and never sets or reads the session cookie. It shows the same drop
+zone as the panel (file picker, drag-and-drop, Ctrl+V) and the remaining limits below it. Uploads go to
+`POST /_/api/public/upload?p=<token>`, which requires a matching `Origin` and the link's own
+`X-CSRF-Token` (rendered into the public page). Names are validated as usual; a public upload never
+overwrites anything — when a name is taken the file is saved as `name (2).ext`, `name (3).ext` and so on.
+The size limit is enforced while streaming (`413`), the file limit before it (`403`), and both again
+atomically when the file is published, so parallel uploads cannot exceed them. An unknown or expired token
+gives `404`.
+
+Files sent through a link are placed in a virtual group named `<token> - <YYYY-MM-DD>` (the creation date in
+the owner's time zone), created at the top of the list on the first upload. Later uploads join whichever
+group currently holds the link's files (`files.public_link_id`), so the group may be renamed or moved. Owner
+endpoints: `POST /_/api/public-links` and `DELETE /_/api/public-links/{token}`, both with the usual
+`Origin` and `X-CSRF-Token` checks. nginx needs no changes, because `/_/` already goes to the application.
+
+A link is a bearer secret: anyone who has it can upload until it expires, is deleted or reaches its limits.
+A link without a size limit lets them fill the disk, so prefer setting one.
 
 ## Live updates
 

@@ -26,8 +26,173 @@ if (loginForm) {
   });
 }
 
-const dropzone = document.querySelector("#dropzone");
-if (dropzone) {
+function formatSize(size) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++; }
+  return `${unit ? size.toFixed(1) : size} ${units[unit]}`;
+}
+function formatEntries(root) {
+  root.querySelectorAll(".size").forEach(el => { el.textContent = formatSize(Number(el.dataset.size)); });
+  root.querySelectorAll("time").forEach(el => {
+    const date = new Date(el.dateTime);
+    if (!Number.isNaN(date.valueOf())) el.textContent = date.toLocaleString("pl-PL");
+  });
+}
+
+// Browsers name every pasted screenshot "image.png"; give such files a unique, timestamped name.
+function pastedName(file, index) {
+  if (!file.type.startsWith("image/") || (file.name && !/^image\.\w+$/i.test(file.name))) return file.name;
+  const fromName = /\.(\w+)$/.exec(file.name || "")?.[1];
+  const fromType = /^image\/([a-z0-9]+)/i.exec(file.type)?.[1]?.replace(/^jpeg$/i, "jpg");
+  const extension = (fromName || fromType || "png").toLowerCase();
+  const now = new Date();
+  const pad = value => String(value).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  return `clipboard-${stamp}${index ? `-${index + 1}` : ""}.${extension}`;
+}
+
+// File picker, drag-and-drop onto the drop zone and pasting from the clipboard all feed `enqueue`.
+function wireDropzone(dropzone, input, enqueue, blocked = () => false) {
+  input.addEventListener("change", () => { enqueue([...input.files]); input.value = ""; });
+  for (const event of ["dragenter", "dragover"]) dropzone.addEventListener(event, e => {
+    e.preventDefault(); dropzone.classList.add("dragging");
+  });
+  dropzone.addEventListener("dragleave", e => {
+    if (!dropzone.contains(e.relatedTarget)) dropzone.classList.remove("dragging");
+  });
+  dropzone.addEventListener("drop", e => {
+    e.preventDefault(); dropzone.classList.remove("dragging"); enqueue([...e.dataTransfer.files]);
+  });
+  document.addEventListener("paste", event => {
+    if (blocked() || document.querySelector("dialog[open]")) return;
+    if (event.target.closest?.("input, textarea, [contenteditable]")) return;
+    const files = [...(event.clipboardData?.files || [])];
+    if (!files.length) return;
+    event.preventDefault();
+    let renamed = 0;
+    const named = files.map(file => {
+      const name = pastedName(file, renamed);
+      if (name === file.name) return file;
+      renamed++;
+      return new File([file], name, {type: file.type, lastModified: file.lastModified});
+    });
+    toast(named.length === 1 ? "Wklejono plik ze schowka." : `Wklejono pliki ze schowka: ${named.length}.`);
+    enqueue(named);
+  });
+}
+function queueRow(queue, name) {
+  const row = document.createElement("div");
+  row.className = "upload-row";
+  const label = document.createElement("span");
+  label.textContent = name;
+  const progress = document.createElement("progress");
+  progress.max = 100;
+  row.append(label, progress);
+  queue.append(row);
+  return {row, label, progress};
+}
+function sendFile(url, csrf, file, progress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.setRequestHeader("X-CSRF-Token", csrf);
+    xhr.responseType = "json";
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable) progress.value = event.loaded / event.total * 100;
+    };
+    xhr.onload = () => resolve({status: xhr.status, body: xhr.response});
+    xhr.onerror = () => reject(new Error("Błąd połączenia"));
+    const form = new FormData();
+    form.append("file", file, file.name);
+    xhr.send(form);
+  });
+}
+
+const publicLimits = document.querySelector("#public-limits");
+if (publicLimits) {
+  const csrf = document.querySelector('meta[name="csrf-token"]').content;
+  const token = document.querySelector('meta[name="public-token"]').content;
+  const dropzone = document.querySelector("#dropzone");
+  const input = document.querySelector("#files");
+  const queue = document.querySelector("#queue");
+  const optional = value => value === "" ? null : Number(value);
+  const limits = {
+    usedFiles: Number(publicLimits.dataset.usedFiles),
+    maxFiles: optional(publicLimits.dataset.maxFiles),
+    usedBytes: Number(publicLimits.dataset.usedBytes),
+    maxBytes: optional(publicLimits.dataset.maxBytes),
+  };
+  const remainingFiles = () => limits.maxFiles === null ? Infinity : Math.max(0, limits.maxFiles - limits.usedFiles);
+  const remainingBytes = () => limits.maxBytes === null ? Infinity : Math.max(0, limits.maxBytes - limits.usedBytes);
+  let inactive = false;
+  function renderLimits() {
+    document.querySelector("#public-limit-files").textContent = limits.maxFiles === null
+      ? `Przesłane pliki: ${limits.usedFiles} (bez limitu)`
+      : `Pozostało plików: ${remainingFiles()} / ${limits.maxFiles}`;
+    document.querySelector("#public-limit-bytes").textContent = limits.maxBytes === null
+      ? `Przesłano: ${formatSize(limits.usedBytes)} (bez limitu rozmiaru)`
+      : `Pozostało miejsca: ${formatSize(remainingBytes())} / ${formatSize(limits.maxBytes)}`;
+    const exhausted = inactive || remainingFiles() === 0 || remainingBytes() === 0;
+    document.querySelector("#public-limit-reached").hidden = !exhausted;
+    if (inactive) document.querySelector("#public-limit-reached").textContent = "Ten link wygasł lub został usunięty.";
+    dropzone.classList.toggle("disabled", exhausted);
+    dropzone.inert = exhausted;
+  }
+  renderLimits();
+
+  const pending = [];
+  let running = false;
+  async function processQueue() {
+    if (running) return;
+    running = true;
+    while (pending.length) {
+      const file = pending.shift();
+      const {row, label, progress} = queueRow(queue, file.name);
+      try {
+        if (inactive) throw new Error("link jest nieaktywny");
+        if (remainingFiles() === 0) throw new Error("osiągnięto limit liczby plików");
+        if (file.size > remainingBytes()) throw new Error(`plik jest większy niż pozostałe miejsce (${formatSize(remainingBytes())})`);
+        const {status, body} = await sendFile(`/_/api/public/upload?p=${encodeURIComponent(token)}`, csrf, file, progress);
+        if (status >= 200 && status < 300) {
+          limits.usedFiles++;
+          limits.usedBytes += body.size;
+          if (body.remaining_files !== null && limits.maxFiles !== null) limits.usedFiles = limits.maxFiles - body.remaining_files;
+          if (body.remaining_bytes !== null && limits.maxBytes !== null) limits.usedBytes = limits.maxBytes - body.remaining_bytes;
+          row.classList.add("done");
+          progress.remove();
+          label.textContent = body.name === file.name ? `${file.name} — gotowe` : `${file.name} — gotowe (zapisano jako „${body.name}”)`;
+        } else if (status === 404) {
+          inactive = true;
+          throw new Error("link wygasł lub został usunięty");
+        } else if (status === 403 && body?.error === "file_limit") {
+          limits.usedFiles = limits.maxFiles ?? limits.usedFiles;
+          throw new Error("osiągnięto limit liczby plików");
+        } else if (status === 413) {
+          throw new Error("przekroczono limit rozmiaru");
+        } else if (status === 400 && body?.error === "invalid_name") {
+          throw new Error("niedozwolona nazwa pliku");
+        } else if (status === 409) {
+          throw new Error("plik o tej nazwie już istnieje");
+        } else {
+          throw new Error(`nie udało się przesłać pliku (HTTP ${status})`);
+        }
+      } catch (error) {
+        progress.remove();
+        row.classList.add("failed");
+        label.textContent = `${file.name} — ${error.message}`;
+        toast(`Nie przesłano „${file.name}”: ${error.message}.`);
+      }
+      renderLimits();
+    }
+    running = false;
+  }
+  wireDropzone(dropzone, input, files => { pending.push(...files); processQueue(); });
+}
+
+const fileListElement = document.querySelector("#file-list");
+if (fileListElement) {
+  const dropzone = document.querySelector("#dropzone");
   const csrf = document.querySelector('meta[name="csrf-token"]').content;
   const input = document.querySelector("#files");
   const queue = document.querySelector("#queue");
@@ -45,21 +210,10 @@ if (dropzone) {
   let failed = false;
   const pending = [];
 
-  function formatSize(size) {
-    const units = ["B", "KB", "MB", "GB", "TB"];
-    let unit = 0;
-    while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++; }
-    return `${unit ? size.toFixed(1) : size} ${units[unit]}`;
-  }
-  function formatEntries(root) {
-    root.querySelectorAll(".size").forEach(el => { el.textContent = formatSize(Number(el.dataset.size)); });
-    root.querySelectorAll("time").forEach(el => {
-      const date = new Date(el.dateTime);
-      if (!Number.isNaN(date.valueOf())) el.textContent = date.toLocaleString("pl-PL");
-    });
-  }
-  const fileList = document.querySelector("#file-list");
+  const fileList = fileListElement;
   formatEntries(fileList);
+  let publicLinkList = document.querySelector("#public-link-list");
+  formatEntries(publicLinkList);
   const toggleAllGroups = document.querySelector("#toggle-all-groups");
   const groupTemplate = document.querySelector("#group-template");
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -217,6 +371,14 @@ if (dropzone) {
       if (!nextList) throw new Error("niepoprawna odpowiedź");
       if (busy()) { refreshPending = true; return; }
       pageRevision = Number(next.querySelector('meta[name="revision"]')?.content ?? pageRevision);
+      // Public link counters change with every public upload, so the list is always replaced.
+      const nextLinks = next.querySelector("#public-link-list");
+      if (nextLinks) {
+        const adopted = document.adoptNode(nextLinks);
+        formatEntries(adopted);
+        publicLinkList.replaceWith(adopted);
+        publicLinkList = adopted;
+      }
       if (listSignature(nextList) === listSignature(fileList)) return;
       const before = itemKeys(fileList);
       const collapsed = new Map([...before].filter(([key]) => key.startsWith("g:")).map(([key, el]) => [key, el.hasAttribute("data-collapsed")]));
@@ -555,20 +717,8 @@ if (dropzone) {
     return new Promise(resolve => dialog.addEventListener("close", () => resolve(dialog.returnValue === "replace"), {once: true}));
   }
 
-  function send(file, overwrite, progress) {
-    return new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open("POST", `/_/api/upload?overwrite=${overwrite ? 1 : 0}`);
-      xhr.setRequestHeader("X-CSRF-Token", csrf);
-      xhr.upload.onprogress = event => {
-        if (event.lengthComputable) progress.value = event.loaded / event.total * 100;
-      };
-      xhr.onload = () => resolve(xhr.status);
-      xhr.onerror = () => reject(new Error("Błąd połączenia"));
-      const form = new FormData();
-      form.append("file", file, file.name);
-      xhr.send(form);
-    });
+  async function send(file, overwrite, progress) {
+    return (await sendFile(`/_/api/upload?overwrite=${overwrite ? 1 : 0}`, csrf, file, progress)).status;
   }
 
   async function processQueue() {
@@ -576,14 +726,7 @@ if (dropzone) {
     running = true;
     while (pending.length) {
       const file = pending.shift();
-      const row = document.createElement("div");
-      row.className = "upload-row";
-      const label = document.createElement("span");
-      label.textContent = file.name;
-      const progress = document.createElement("progress");
-      progress.max = 100;
-      row.append(label, progress);
-      queue.append(row);
+      const {row, label, progress} = queueRow(queue, file.name);
       try {
         const check = await fetch(`/_/api/exists?name=${encodeURIComponent(file.name)}`, {method: "HEAD", cache: "no-store"});
         if (!check.ok && check.status !== 404) throw new Error("Nie udało się sprawdzić nazwy pliku");
@@ -618,43 +761,70 @@ if (dropzone) {
     failed = false;
   }
   function enqueue(files) { pending.push(...files); processQueue(); }
-  input.addEventListener("change", () => { enqueue(input.files); input.value = ""; });
-  for (const event of ["dragenter", "dragover"]) dropzone.addEventListener(event, e => {
-    e.preventDefault(); dropzone.classList.add("dragging");
+  wireDropzone(dropzone, input, enqueue, () => Boolean(drag));
+
+  // Public upload links: created in a dialog, listed in the header, copied or deleted from there.
+  const publicLinkDialog = document.querySelector("#public-link-dialog");
+  const publicLinkForm = document.querySelector("#public-link-form");
+  const publicLinkError = document.querySelector("#public-link-error");
+  const publicLinkSubmit = document.querySelector("#public-link-submit");
+  document.querySelector("#new-public-link").addEventListener("click", () => {
+    publicLinkForm.reset();
+    publicLinkError.textContent = "";
+    publicLinkDialog.showModal();
   });
-  dropzone.addEventListener("dragleave", e => {
-    if (!dropzone.contains(e.relatedTarget)) dropzone.classList.remove("dragging");
-  });
-  dropzone.addEventListener("drop", e => {
-    e.preventDefault(); dropzone.classList.remove("dragging"); enqueue(e.dataTransfer.files);
-  });
-  // Browsers name every pasted screenshot "image.png"; give such files a unique, timestamped name.
-  function pastedName(file, index) {
-    if (!file.type.startsWith("image/") || (file.name && !/^image\.\w+$/i.test(file.name))) return file.name;
-    const fromName = /\.(\w+)$/.exec(file.name || "")?.[1];
-    const fromType = /^image\/([a-z0-9]+)/i.exec(file.type)?.[1]?.replace(/^jpeg$/i, "jpg");
-    const extension = (fromName || fromType || "png").toLowerCase();
-    const now = new Date();
-    const pad = value => String(value).padStart(2, "0");
-    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-    return `clipboard-${stamp}${index ? `-${index + 1}` : ""}.${extension}`;
-  }
-  document.addEventListener("paste", event => {
-    if (drag || document.querySelector("dialog[open]")) return;
-    if (event.target.closest?.("input, textarea, [contenteditable]")) return;
-    const files = [...(event.clipboardData?.files || [])];
-    if (!files.length) return;
+  document.querySelector("#public-link-cancel").addEventListener("click", () => publicLinkDialog.close());
+  publicLinkForm.addEventListener("submit", async event => {
     event.preventDefault();
-    let renamed = 0;
-    const named = files.map(file => {
-      const name = pastedName(file, renamed);
-      if (name === file.name) return file;
-      renamed++;
-      return new File([file], name, {type: file.type, lastModified: file.lastModified});
-    });
-    toast(named.length === 1 ? "Wklejono plik ze schowka." : `Wklejono pliki ze schowka: ${named.length}.`);
-    enqueue(named);
+    const fields = publicLinkForm.elements;
+    const number = field => {
+      const value = field.value.trim();
+      if (!value) return null;
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed < 1) throw new Error(`Pole „${field.labels[0]?.textContent ?? field.name}” musi być dodatnią liczbą całkowitą.`);
+      return parsed;
+    };
+    let body;
+    try {
+      const expires = number(fields.expires);
+      body = {
+        max_files: number(fields.max_files),
+        max_mb: number(fields.max_mb),
+        expires_hours: expires === null ? null : expires * Number(fields.expires_unit.value),
+        utc_offset_minutes: -new Date().getTimezoneOffset(),
+      };
+    } catch (error) { publicLinkError.textContent = error.message; return; }
+    publicLinkSubmit.disabled = true;
+    publicLinkError.textContent = "";
+    try {
+      const response = await fetch("/_/api/public-links", {method: "POST", headers: {"X-CSRF-Token": csrf, "Content-Type": "application/json"}, body: JSON.stringify(body)});
+      if (response.status === 400 || response.status === 422) { publicLinkError.textContent = "Nieprawidłowe wartości limitów."; return; }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const {url} = await response.json();
+      publicLinkDialog.close();
+      try { await navigator.clipboard.writeText(url); toast("Link publiczny utworzony i skopiowany."); }
+      catch { toast("Link publiczny utworzony."); }
+      await refreshList();
+    } catch (error) {
+      publicLinkError.textContent = `Nie udało się utworzyć linku: ${error.message}`;
+    } finally {
+      publicLinkSubmit.disabled = false;
+    }
   });
+  document.querySelector(".header-side").addEventListener("click", async event => {
+    const copy = event.target.closest(".link-copy");
+    if (copy) { copyLink(copy); return; }
+    const remove = event.target.closest(".link-delete");
+    if (!remove) return;
+    if (!confirm(`Usunąć link publiczny „${remove.dataset.token}”? Przesłane pliki zostaną.`)) return;
+    remove.disabled = true;
+    try {
+      const response = await fetch(`/_/api/public-links/${encodeURIComponent(remove.dataset.token)}`, {method: "DELETE", headers: {"X-CSRF-Token": csrf}});
+      if (!response.ok && response.status !== 404) throw new Error(`HTTP ${response.status}`);
+      await refreshList();
+    } catch (error) { toast(`Nie udało się usunąć linku: ${error.message}`); remove.disabled = false; }
+  });
+
   async function copyLink(button) {
     try { await navigator.clipboard.writeText(button.dataset.url); toast("Link skopiowany."); }
     catch { toast("Nie udało się skopiować linku."); }
