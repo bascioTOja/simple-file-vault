@@ -811,7 +811,7 @@ if (fileListElement) {
       publicLinkSubmit.disabled = false;
     }
   });
-  document.querySelector(".header-side").addEventListener("click", async event => {
+  document.querySelector("#public-links").addEventListener("click", async event => {
     const copy = event.target.closest(".link-copy");
     if (copy) { copyLink(copy); return; }
     const remove = event.target.closest(".link-delete");

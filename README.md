@@ -143,7 +143,7 @@ groups without files are removed. Collapsed state lives only in the browser — 
 
 ## Public upload links
 
-The **Nowy link publiczny** button in the top-right corner of the panel creates a link of the form
+The share icon (**Nowy link publiczny**) in the top-right corner of the page creates a link of the form
 `https://files.example.com/_/?p=<token>`, where the token has 10 random characters from `[A-Za-z0-9]`.
 Optional limits are set when the link is created: the maximum number of files, the maximum total size in MB
 (1 MB = 1024² bytes) and how long the link stays valid (hours or days). Active links are listed under the
