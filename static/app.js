@@ -845,7 +845,9 @@ if (fileListElement) {
     renameError.textContent = "";
     renameDialog.showModal();
     renameInput.focus();
-    renameInput.select();
+    const extensionIndex = renamingName.lastIndexOf(".");
+    if (extensionIndex > 0) renameInput.setSelectionRange(0, extensionIndex);
+    else renameInput.select();
   }
   renameGenerate.addEventListener("click", () => {
     if (!globalThis.crypto?.getRandomValues) {
